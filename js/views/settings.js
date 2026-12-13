@@ -52,7 +52,7 @@ export default {
         </div>
         <div class="msg" id="m-data"></div>
       </div>
-      <p class="muted small" style="text-align:center">Palestra · v0.1</p>`;
+      <p class="muted small" style="text-align:center">Palestra · v0.2</p>`;
 
     const $ = s => el.querySelector(s);
     const say = (id, text, ok = true) => { const m = $(id); m.textContent = text; m.className = 'msg ' + (ok ? 'ok' : 'err'); };

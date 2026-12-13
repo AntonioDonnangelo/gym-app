@@ -43,3 +43,32 @@ button.danger { color: var(--danger); border-color: var(--danger); background: t
   border: 1px solid var(--line); color: var(--muted); }
 .msg { margin-top: 10px; font-size: .9rem; }
 .msg.ok { color: var(--accent); } .msg.err { color: var(--danger); }
+.inline { display: flex; gap: 8px; } .inline input { flex: 1; }
+details { margin-top: 12px; } summary { cursor: pointer; color: var(--accent); font-weight: 600; padding: 4px 0; }
+.row.tight { margin-top: 0; margin-bottom: 8px; align-items: center; }
+.row.tight select { width: auto; flex: 1; min-width: 140px; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; padding: 8px 10px; font-size: .85rem; background: transparent; color: var(--muted); }
+.seg button.active { background: var(--line); color: var(--text); }
+.chart { position: relative; touch-action: pan-y; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart .grid { stroke: var(--line); stroke-width: 1; }
+.chart .axis { fill: var(--muted); font-size: 11px; }
+.chart .target { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 4; }
+.chart .series { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .dot { fill: var(--accent); stroke: var(--card); stroke-width: 2; }
+.chart .dot.raw { fill: var(--muted); stroke-width: 1; }
+.chart .dot.hi { fill: var(--text); }
+.chart .cross { stroke: var(--muted); stroke-width: 1; }
+.chart .tip { position: absolute; top: -6px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+  padding: 6px 10px; font-size: .85rem; pointer-events: none; white-space: nowrap; }
+.legend { display: flex; gap: 16px; margin-top: 6px; }
+.legend i { display: inline-block; vertical-align: middle; margin-right: 6px; }
+.k-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.k-line { width: 16px; height: 2px; background: var(--accent); }
+.hist { list-style: none; margin: 0; padding: 0; }
+.hist li { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; border-top: 1px solid var(--line); }
+.hist li:first-child { border-top: 0; padding-top: 0; }
+.h-main { flex: 1; min-width: 0; }
+.h-act { display: flex; gap: 6px; } .h-act button { padding: 6px 9px; }
+[hidden] { display: none !important; }
