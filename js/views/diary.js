@@ -1,8 +1,275 @@
+import { all, put, remove, getSetting, today } from '../db.js';
+import { estimateMeal, getAiConfig } from '../ai.js';
+import { MACROS, sumMacros } from '../nutrition.js';
+
+// Pasti (store meals): {id, date, type, text, items:[{name, quantity, kcal, protein_g, carbs_g, fat_g}],
+//                       kcal, protein_g, carbs_g, fat_g, notes, createdAt}
+const TYPES = ['Colazione', 'Pranzo', 'Spuntino', 'Cena'];
+const FIELDS = ['kcal', 'protein_g', 'carbs_g', 'fat_g'];
+
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const r0 = v => Math.round(v || 0).toLocaleString('it-IT');
+const shift = (d, n) => { const x = new Date(d + 'T12:00:00'); x.setDate(x.getDate() + n); return x.toLocaleDateString('sv-SE'); };
+const fmtDay = d => {
+  if (d === today()) return 'Oggi';
+  if (d === shift(today(), -1)) return 'Ieri';
+  return new Date(d + 'T12:00:00').toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long' });
+};
+const guessType = () => {
+  const h = new Date().getHours();
+  return h < 11 ? 'Colazione' : h < 15 ? 'Pranzo' : h < 18.5 ? 'Spuntino' : 'Cena';
+};
+const parseNum = v => { const n = parseFloat(String(v).replace(',', '.')); return Number.isFinite(n) && n >= 0 ? n : 0; };
+
+let day = null; // giorno visualizzato (resta tra un render e l'altro)
+
 export default {
   title: 'Diario',
-  render(el) {
-    el.innerHTML = `<div class="card"><h2>Calorie e proteine <span class="badge">in arrivo</span></h2>
-      <p class="muted">Scrivi a parole cosa hai mangiato e l'AI stima calorie e proteine, confrontandole con i tuoi obiettivi.
-      Puoi già configurare la chiave AI nelle <a href="#/impostazioni">Impostazioni</a>.</p></div>`;
+  async render(el) {
+    if (!day || day > today()) day = today();
+    const [meals, profile, ai] = await Promise.all([all('meals'), getSetting('profile', {}), getAiConfig()]);
+    const dayMeals = meals.filter(m => m.date === day).sort((a, b) =>
+      TYPES.indexOf(a.type) - TYPES.indexOf(b.type) || (a.createdAt || '').localeCompare(b.createdAt || ''));
+    const tot = sumMacros(dayMeals);
+    let editing = null; // pasto in modifica
+    let items = [];     // voci nell'editor
+
+    el.innerHTML = `
+      <div class="daynav">
+        <button type="button" id="d-prev" aria-label="Giorno precedente">‹</button>
+        <label class="daylabel">${esc(fmtDay(day))}<input type="date" id="d-pick" value="${day}" max="${today()}"></label>
+        <button type="button" id="d-next" aria-label="Giorno successivo" ${day >= today() ? 'disabled' : ''}>›</button>
+      </div>
+
+      <div class="card" id="c-tot">
+        <h2>Totale ${day === today() ? 'di oggi' : 'del giorno'}</h2>
+        ${MACROS.map(m => {
+          const v = tot[m.key], t = profile[m.target];
+          const pct = t ? Math.min(100, (v / t) * 100) : 0;
+          const over = t && m.key !== 'protein_g' && v > t * 1.05;
+          return `<div class="macro">
+            <div class="macro-h"><span>${m.label}</span><span><strong>${r0(v)}</strong>${t ? ` / ${r0(t)}` : ''} ${m.unit}</span></div>
+            ${t ? `<div class="bar ${over ? 'over' : ''} ${m.key}"><i style="width:${pct}%"></i></div>` : ''}
+          </div>`;
+        }).join('')}
+        ${profile.kcalTarget || profile.proteinTarget ? `<p class="small muted" style="margin-bottom:0">${[
+          profile.kcalTarget && (tot.kcal <= profile.kcalTarget ? `Restano <strong>${r0(profile.kcalTarget - tot.kcal)} kcal</strong>` : `<span class="warn">${r0(tot.kcal - profile.kcalTarget)} kcal oltre l'obiettivo</span>`),
+          profile.proteinTarget && (tot.protein_g < profile.proteinTarget ? `mancano <strong>${r0(profile.proteinTarget - tot.protein_g)} g di proteine</strong>` : 'proteine raggiunte ✓'),
+        ].filter(Boolean).join(' · ')}</p>`
+          : '<p class="small muted" style="margin-bottom:0">Imposta gli obiettivi nelle <a href="#/impostazioni">Impostazioni</a> (c\'è il calcolo automatico per la ricomposizione).</p>'}
+      </div>
+
+      <form class="card" id="f-meal" autocomplete="off">
+        <h2 id="f-title">Aggiungi pasto</h2>
+        <select name="type" aria-label="Tipo di pasto">${TYPES.map(t => `<option>${t}</option>`).join('')}</select>
+        <label>Cosa hai mangiato?</label>
+        <textarea name="text" maxlength="1000" placeholder="es. 80 g di pasta al pomodoro con parmigiano, 150 g di petto di pollo alla griglia, insalata con un cucchiaio d'olio, una mela"></textarea>
+        <div class="row">
+          <button type="button" class="primary" id="b-est">✨ Stima con AI</button>
+          <button type="button" id="b-manual">Inserisci a mano</button>
+        </div>
+        ${ai.apiKey ? '' : '<p class="small muted">Per la stima AI aggiungi una chiave gratuita nelle <a href="#/impostazioni">Impostazioni</a>.</p>'}
+        <div class="msg" id="m-meal"></div>
+        <div id="editor" hidden>
+          <p class="small muted" id="ai-notes"></p>
+          <div id="items"></div>
+          <div class="row tight"><button type="button" id="b-add">+ Voce</button></div>
+          <div class="sum" id="sum"></div>
+          <div class="row"><button class="primary">Salva pasto</button><button type="button" id="b-cancel">Annulla</button></div>
+        </div>
+      </form>
+
+      <div id="meals"></div>
+      <div class="card" id="c-week"></div>`;
+
+    const $ = s => el.querySelector(s);
+    const form = $('#f-meal');
+    const say = (text, ok = true) => { const m = $('#m-meal'); m.textContent = text; m.className = 'msg ' + (ok ? 'ok' : 'err'); };
+    const go = d => { day = d; this.render(el); };
+
+    // --- Navigazione tra i giorni ---
+    $('#d-prev').addEventListener('click', () => go(shift(day, -1)));
+    $('#d-next').addEventListener('click', () => go(shift(day, 1)));
+    $('#d-pick').addEventListener('change', e => e.target.value && go(e.target.value));
+
+    // --- Editor delle voci ---
+    const drawItems = () => {
+      $('#items').innerHTML = items.map((it, i) => `<div class="item" data-i="${i}">
+        <div class="inline">
+          <input data-f="name" value="${esc(it.name)}" placeholder="Alimento" aria-label="Alimento">
+          <button type="button" data-rm="${i}" aria-label="Rimuovi voce">✕</button>
+        </div>
+        <div class="item-grid">
+          <div><label>Quantità</label><input data-f="quantity" value="${esc(it.quantity)}" placeholder="es. 100 g"></div>
+          ${[['kcal', 'kcal'], ['protein_g', 'Prot. g'], ['carbs_g', 'Carb. g'], ['fat_g', 'Grassi g']].map(([f, l]) =>
+            `<div><label>${l}</label><input data-f="${f}" type="number" step="${f === 'kcal' ? 1 : 0.1}" min="0" inputmode="decimal" value="${it[f] ?? ''}"></div>`).join('')}
+        </div></div>`).join('') || '<p class="muted small">Nessuna voce: aggiungine una.</p>';
+      drawSum();
+    };
+    const drawSum = () => {
+      const t = sumMacros(items);
+      $('#sum').innerHTML = `Totale pasto: <strong>${r0(t.kcal)} kcal</strong> · P ${r0(t.protein_g)} g · C ${r0(t.carbs_g)} g · G ${r0(t.fat_g)} g`;
+    };
+    $('#items').addEventListener('input', e => {
+      const f = e.target.dataset.f, i = e.target.closest('.item')?.dataset.i;
+      if (!f || i == null) return;
+      items[i][f] = FIELDS.includes(f) ? parseNum(e.target.value) : e.target.value;
+      if (FIELDS.includes(f)) drawSum();
+    });
+    $('#items').addEventListener('click', e => {
+      const rm = e.target.closest('[data-rm]');
+      if (rm) { items.splice(Number(rm.dataset.rm), 1); drawItems(); }
+    });
+    $('#b-add').addEventListener('click', () => {
+      items.push({ name: '', quantity: '', kcal: 0, protein_g: 0, carbs_g: 0, fat_g: 0 });
+      drawItems();
+      $('#items .item:last-child input')?.focus();
+    });
+
+    const openEditor = (list, notes = '') => {
+      items = list.map(x => ({ ...x }));
+      $('#ai-notes').textContent = notes;
+      $('#ai-notes').hidden = !notes;
+      $('#editor').hidden = false;
+      drawItems();
+    };
+    const resetForm = () => {
+      editing = null; items = [];
+      form.reset();
+      form.type.value = guessType();
+      $('#editor').hidden = true;
+      $('#f-title').textContent = 'Aggiungi pasto';
+      $('#m-meal').textContent = '';
+    };
+
+    $('#b-est').addEventListener('click', async () => {
+      const text = form.text.value.trim();
+      if (!text) return say('Descrivi prima cosa hai mangiato', false);
+      const btn = $('#b-est');
+      btn.disabled = true; btn.textContent = 'Stimo…';
+      say('');
+      try {
+        const res = await estimateMeal(text, form.type.value);
+        openEditor(res.items, res.notes ? `Ipotesi AI: ${res.notes}` : '');
+        say('Stima pronta: controlla e correggi i valori prima di salvare.');
+      } catch (err) {
+        say(err.message.includes('Failed to fetch') ? 'Connessione al provider AI non riuscita (sei offline?)' : err.message, false);
+      } finally {
+        btn.disabled = false; btn.textContent = '✨ Stima con AI';
+      }
+    });
+    $('#b-manual').addEventListener('click', () => {
+      const name = form.text.value.trim().slice(0, 80);
+      openEditor(items.length ? items : [{ name, quantity: '', kcal: 0, protein_g: 0, carbs_g: 0, fat_g: 0 }]);
+    });
+    $('#b-cancel').addEventListener('click', resetForm);
+
+    form.addEventListener('submit', async e => {
+      e.preventDefault();
+      const clean = items
+        .map(it => ({ ...it, name: String(it.name).trim() || 'Alimento', quantity: String(it.quantity || '').trim() }))
+        .filter(it => FIELDS.some(f => it[f] > 0));
+      if (!clean.length) return say('Inserisci almeno una voce con dei valori', false);
+      const t = sumMacros(clean);
+      const rec = {
+        date: editing?.date || day,
+        type: form.type.value,
+        text: form.text.value.trim(),
+        items: clean,
+        kcal: Math.round(t.kcal),
+        protein_g: Math.round(t.protein_g * 10) / 10,
+        carbs_g: Math.round(t.carbs_g * 10) / 10,
+        fat_g: Math.round(t.fat_g * 10) / 10,
+        notes: $('#ai-notes').hidden ? '' : $('#ai-notes').textContent,
+        createdAt: editing?.createdAt || new Date().toISOString(),
+      };
+      if (editing) rec.id = editing.id;
+      await put('meals', rec);
+      await this.render(el);
+      say(editing ? 'Pasto aggiornato' : 'Pasto salvato');
+    });
+
+    // --- Pasti del giorno ---
+    $('#meals').innerHTML = dayMeals.length
+      ? TYPES.filter(t => dayMeals.some(m => m.type === t)).map(t => {
+        const ms = dayMeals.filter(m => m.type === t), st = sumMacros(ms);
+        return `<div class="card"><h2 class="meal-h"><span>${t}</span><span class="muted small">${r0(st.kcal)} kcal · ${r0(st.protein_g)} g prot.</span></h2>
+          <ul class="hist">${ms.map(m => `<li>
+            <div class="h-main">
+              ${(m.items || []).map(it => `<div class="meal-item"><span>${esc(it.name)}${it.quantity ? ` <span class="muted small">${esc(it.quantity)}</span>` : ''}</span>
+                <span class="muted small">${r0(it.kcal)} kcal · ${r0(it.protein_g)} P</span></div>`).join('')}
+              <div class="small muted">Totale ${r0(m.kcal)} kcal · P ${r0(m.protein_g)} · C ${r0(m.carbs_g)} · G ${r0(m.fat_g)}</div>
+            </div>
+            <div class="h-act">
+              <button type="button" data-edit="${esc(m.id)}" aria-label="Modifica">✏️</button>
+              <button type="button" data-del="${esc(m.id)}" aria-label="Elimina">🗑️</button>
+            </div></li>`).join('')}</ul></div>`;
+      }).join('')
+      : `<div class="card"><p class="muted" style="margin:0">Nessun pasto registrato ${day === today() ? 'oggi' : 'in questo giorno'}.</p></div>`;
+
+    $('#meals').addEventListener('click', async e => {
+      const b = e.target.closest('button');
+      const rec = b && meals.find(x => x.id === (b.dataset.edit || b.dataset.del));
+      if (!rec) return;
+      if (b.dataset.edit) {
+        editing = rec;
+        form.type.value = rec.type;
+        form.text.value = rec.text || '';
+        $('#f-title').textContent = 'Modifica pasto';
+        openEditor(rec.items || [], rec.notes || '');
+        say('');
+        form.scrollIntoView({ behavior: 'smooth' });
+      } else if (confirm(`Eliminare questo pasto (${rec.type}, ${r0(rec.kcal)} kcal)?`)) {
+        await remove('meals', rec.id);
+        this.render(el);
+      }
+    });
+
+    // --- Pasti recenti da ripetere ---
+    const seen = new Set();
+    const recent = [...meals].reverse().filter(m => {
+      const k = (m.items || []).map(i => i.name).join('|').toLowerCase();
+      if (!k || seen.has(k)) return false;
+      seen.add(k); return true;
+    }).slice(0, 8);
+    if (recent.length) {
+      $('#meals').insertAdjacentHTML('beforeend', `<details class="card" id="d-recent"><summary>Ripeti un pasto recente</summary>
+        <ul class="hist" style="margin-top:8px">${recent.map(m => `<li><div class="h-main">
+          <div>${esc((m.items || []).map(i => i.name).join(', '))}</div>
+          <div class="small muted">${esc(m.type)} · ${r0(m.kcal)} kcal · ${r0(m.protein_g)} g prot.</div></div>
+          <div class="h-act"><button type="button" data-copy="${esc(m.id)}">+ Aggiungi</button></div></li>`).join('')}</ul></details>`);
+      $('#d-recent').addEventListener('click', e => {
+        const id = e.target.closest('[data-copy]')?.dataset.copy;
+        const m = id && meals.find(x => x.id === id);
+        if (!m) return;
+        resetForm();
+        form.type.value = guessType();
+        form.text.value = m.text || '';
+        openEditor(m.items || []);
+        say('Pasto copiato: correggi se serve e salva.');
+        form.scrollIntoView({ behavior: 'smooth' });
+      });
+    }
+
+    // --- Ultimi 7 giorni ---
+    const days = Array.from({ length: 7 }, (_, i) => shift(today(), -i)).reverse();
+    const perDay = days.map(d => ({ d, ...sumMacros(meals.filter(m => m.date === d)) }));
+    const logged = perDay.filter(x => x.kcal > 0);
+    const avg = k => (logged.length ? logged.reduce((s, x) => s + x[k], 0) / logged.length : 0);
+    const maxK = Math.max(profile.kcalTarget || 0, ...perDay.map(x => x.kcal), 1);
+    $('#c-week').innerHTML = `<h2>Ultimi 7 giorni</h2>
+      ${logged.length ? `<div class="grid2">
+        <div class="stat"><div class="v">${r0(avg('kcal'))}</div><div class="l">kcal medie${profile.kcalTarget ? ` · obiettivo ${r0(profile.kcalTarget)}` : ''}</div></div>
+        <div class="stat"><div class="v">${r0(avg('protein_g'))} g</div><div class="l">proteine medie${profile.proteinTarget ? ` · obiettivo ${r0(profile.proteinTarget)}` : ''}</div></div>
+      </div>
+      <div class="week">${perDay.map(x => `<button type="button" class="wday ${x.d === day ? 'sel' : ''}" data-d="${x.d}" title="${r0(x.kcal)} kcal">
+        <span class="wbar"><i style="height:${(x.kcal / maxK) * 100}%" class="${profile.kcalTarget && x.kcal > profile.kcalTarget * 1.05 ? 'over' : ''}"></i>
+        ${profile.kcalTarget ? `<b style="bottom:${(profile.kcalTarget / maxK) * 100}%"></b>` : ''}</span>
+        <span class="small">${new Date(x.d + 'T12:00:00').toLocaleDateString('it-IT', { weekday: 'narrow' })}</span></button>`).join('')}</div>
+      <p class="small muted" style="margin-bottom:0">Media sui ${logged.length} giorni registrati. Per la ricomposizione conta la costanza settimanale più del singolo giorno.</p>`
+      : '<p class="muted small" style="margin:0">Registra qualche giorno per vedere le medie settimanali.</p>'}`;
+    $('#c-week').addEventListener('click', e => { const d = e.target.closest('[data-d]')?.dataset.d; if (d) go(d); });
+
+    resetForm();
   },
 };

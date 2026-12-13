@@ -1,5 +1,7 @@
-import { getSetting, setSetting, exportAll, importAll, wipeAll } from '../db.js';
+import { getSetting, setSetting, exportAll, importAll, wipeAll, all } from '../db.js';
 import { PROVIDERS, getAiConfig, testConnection } from '../ai.js';
+import { ACTIVITY, recompTargets } from '../nutrition.js';
+import { weightAvg } from './body.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -21,9 +23,18 @@ export default {
           <div><label>Anno di nascita</label><input name="birthYear" type="number" inputmode="numeric" value="${esc(p.birthYear)}"></div>
           <div><label>Altezza (cm)</label><input name="height" type="number" inputmode="decimal" value="${esc(p.height)}"></div>
           <div><label>Peso obiettivo (kg)</label><input name="targetWeight" type="number" step="0.1" inputmode="decimal" value="${esc(p.targetWeight)}"></div>
-          <div><label>Calorie / giorno</label><input name="kcalTarget" type="number" inputmode="numeric" value="${esc(p.kcalTarget)}"></div>
-          <div><label>Proteine / giorno (g)</label><input name="proteinTarget" type="number" inputmode="numeric" value="${esc(p.proteinTarget)}"></div>
         </div>
+        <label>Livello di attività</label>
+        <select name="activity">${ACTIVITY.map(a => `<option value="${a.v}" ${Number(p.activity || 1.375) === a.v ? 'selected' : ''}>${a.label}</option>`).join('')}</select>
+        <h2 style="margin-top:16px">Obiettivi giornalieri</h2>
+        <div class="grid2">
+          <div><label>Calorie (kcal)</label><input name="kcalTarget" type="number" inputmode="numeric" value="${esc(p.kcalTarget)}"></div>
+          <div><label>Proteine (g)</label><input name="proteinTarget" type="number" inputmode="numeric" value="${esc(p.proteinTarget)}"></div>
+          <div><label>Carboidrati (g)</label><input name="carbsTarget" type="number" inputmode="numeric" value="${esc(p.carbsTarget)}"></div>
+          <div><label>Grassi (g)</label><input name="fatTarget" type="number" inputmode="numeric" value="${esc(p.fatTarget)}"></div>
+        </div>
+        <div class="row"><button type="button" id="b-calc">Calcola per ricomposizione</button></div>
+        <div class="msg small" id="m-calc"></div>
         <div class="row"><button class="primary">Salva</button></div>
         <div class="msg" id="m-profile"></div>
       </form>
@@ -52,7 +63,7 @@ export default {
         </div>
         <div class="msg" id="m-data"></div>
       </div>
-      <p class="muted small" style="text-align:center">Palestra · v0.2</p>`;
+      <p class="muted small" style="text-align:center">Palestra · v0.3</p>`;
 
     const $ = s => el.querySelector(s);
     const say = (id, text, ok = true) => { const m = $(id); m.textContent = text; m.className = 'msg ' + (ok ? 'ok' : 'err'); };
@@ -61,9 +72,24 @@ export default {
     $('#f-profile').addEventListener('submit', async e => {
       e.preventDefault();
       const d = formObj(e.target);
-      for (const k of ['birthYear', 'height', 'targetWeight', 'kcalTarget', 'proteinTarget']) d[k] = d[k] ? Number(d[k]) : null;
+      for (const k of ['birthYear', 'height', 'targetWeight', 'activity', 'kcalTarget', 'proteinTarget', 'carbsTarget', 'fatTarget']) d[k] = d[k] ? Number(d[k]) : null;
       await setSetting('profile', d);
       say('#m-profile', 'Salvato');
+    });
+
+    $('#b-calc').addEventListener('click', async () => {
+      const f = $('#f-profile');
+      const body = await all('bodyEntries');
+      const weight = weightAvg(body, 7, 0) ?? body.filter(b => b.weight).at(-1)?.weight;
+      const bf = [...body].reverse().find(b => b.bodyFat)?.bodyFat;
+      const t = recompTargets({
+        sex: f.sex.value, birthYear: Number(f.birthYear.value), height: Number(f.height.value),
+        weight, bodyFat: bf, activity: Number(f.activity.value),
+      });
+      if (!t) return say('#m-calc', 'Servono sesso, anno di nascita, altezza e almeno un peso registrato in Corpo.', false);
+      for (const k of ['kcalTarget', 'proteinTarget', 'carbsTarget', 'fatTarget']) f[k].value = t[k];
+      say('#m-calc', `Fabbisogno stimato ~${t.tdee} kcal (peso ${Math.round(weight * 10) / 10} kg${bf ? `, ${bf}% grasso` : ''}). `
+        + 'Obiettivo: leggero deficit (−12%) e proteine alte. Controlla e premi Salva; aggiusta dopo 2-3 settimane in base al peso medio.');
     });
 
     const aiForm = $('#f-ai');

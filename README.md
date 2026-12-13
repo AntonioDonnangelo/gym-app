@@ -19,6 +19,7 @@ css/style.css
 js/app.js          router e barra di navigazione
 js/db.js           archivio locale: settings, bodyEntries, meals, workouts
 js/ai.js           provider AI e estimateMeal()
+js/nutrition.js    totali macro e calcolo obiettivi (ricomposizione)
 js/views/*.js      una schermata per sezione
 ```
 
@@ -28,6 +29,6 @@ Quando cambi file dell'app, incrementa `CACHE` in `sw.js` così i telefoni scari
 
 ## Roadmap
 1. ✅ Base PWA + hosting
-2. Corpo: peso, misure, % grasso, grafici
-3. Diario: descrizione pasto → stima AI di kcal e proteine
+2. ✅ Corpo: peso, misure, % grasso, grafici
+3. ✅ Diario: descrizione pasto → stima AI di kcal, proteine, carboidrati e grassi (correggibile), obiettivi per ricomposizione
 4. Carichi: registro allenamenti e suggerimenti di progressione
