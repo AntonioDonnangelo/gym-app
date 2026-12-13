@@ -105,3 +105,8 @@ details { margin-top: 12px; } summary { cursor: pointer; color: var(--accent); f
 .wday.sel .wbar i { opacity: 1; }
 .wbar i.over { background: var(--danger); }
 .wbar b { position: absolute; left: -20%; right: -20%; border-top: 1px dashed var(--muted); }
+/* iOS Safari: i campi data hanno una larghezza minima propria e sbordano dalla griglia */
+.grid2 > * { min-width: 0; }
+input[type="date"] { -webkit-appearance: none; appearance: none; min-width: 0; max-width: 100%;
+  min-height: 46px; text-align: left; display: block; }
+input[type="date"]::-webkit-date-and-time-value { text-align: left; }
