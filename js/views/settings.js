@@ -40,7 +40,7 @@ export default {
       </form>
 
       <form class="card" id="f-ai">
-        <h2>AI per la stima dei pasti</h2>
+        <h2>AI: stima pasti e coach allenamento</h2>
         <p class="muted small">Modelli open gratuiti. Crea una chiave gratuita dal provider: resta solo su questo dispositivo.</p>
         <label>Provider</label>
         <select name="provider">${Object.entries(PROVIDERS)

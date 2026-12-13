@@ -69,6 +69,19 @@ export function parseJson(text) {
   return JSON.parse(t.slice(a, b + 1));
 }
 
+// Chiamata che deve restituire JSON. Alcuni modelli/provider non supportano response_format: riprovo senza.
+async function chatJson(sys, user) {
+  const msgs = [{ role: 'system', content: sys }, { role: 'user', content: user }];
+  let out;
+  try {
+    out = await chat(msgs, { json: true });
+  } catch (e) {
+    if (!/Errore 4(00|22)/.test(e.message)) throw e;
+    out = await chat(msgs);
+  }
+  return parseJson(out);
+}
+
 const num = v => {
   const n = typeof v === 'string' ? parseFloat(v.replace(',', '.')) : Number(v);
   return Number.isFinite(n) && n >= 0 ? Math.round(n * 10) / 10 : 0;
@@ -86,16 +99,7 @@ Rispondi SOLO con JSON in questo formato:
 {"items":[{"name":string,"quantity":string,"kcal":number,"protein_g":number,"carbs_g":number,"fat_g":number}],"notes":string}
 In "notes" metti in una frase le ipotesi principali fatte (porzioni, condimenti).`;
   const user = mealType ? `Pasto: ${mealType}\n${text}` : text;
-  const msgs = [{ role: 'system', content: sys }, { role: 'user', content: user }];
-  let out;
-  try {
-    out = await chat(msgs, { json: true });
-  } catch (e) {
-    // alcuni modelli/provider non supportano response_format: riprovo senza
-    if (!/Errore 4(00|22)/.test(e.message)) throw e;
-    out = await chat(msgs);
-  }
-  const data = parseJson(out);
+  const data = await chatJson(sys, user);
   const items = (Array.isArray(data.items) ? data.items : []).map(i => ({
     name: String(i.name || i.nome || 'Alimento').slice(0, 80),
     quantity: String(i.quantity || i.quantita || '').slice(0, 40),
@@ -104,4 +108,51 @@ In "notes" metti in una frase le ipotesi principali fatte (porzioni, condimenti)
   }));
   if (!items.length) throw new Error('L\'AI non ha riconosciuto alimenti: prova a descrivere meglio il pasto');
   return { items, notes: String(data.notes || '').slice(0, 300) };
+}
+
+// --- Allenamento ---
+const COACH = `Sei un preparatore atletico esperto di ipertrofia e ricomposizione corporea (perdere grasso mantenendo o aumentando la massa muscolare, in leggero deficit calorico).
+Ragiona su progressione a doppia progressione (prima le ripetizioni nel range, poi il carico), RPE/RIR, recupero, volume settimanale per gruppo muscolare, sonno e proteine.
+Sii concreto e sintetico, in italiano, dai del tu. Non inventare dati che non ci sono: se mancano informazioni dillo.`;
+
+const strList = (v, n = 5) => (Array.isArray(v) ? v : v ? [v] : []).map(x => String(x).slice(0, 300)).filter(Boolean).slice(0, n);
+
+// Suggerimento di carico per un esercizio, a partire dallo storico.
+// Risposta: {decision: 'aumenta'|'mantieni'|'riduci', weight, reps, sets, reason}
+export async function suggestLoad(context) {
+  const sys = `${COACH}
+Devi decidere il carico per la PROSSIMA sessione di un esercizio, guardando le ultime sessioni.
+Regole indicative: se nell'ultima sessione tutte le serie hanno raggiunto il limite alto del range di ripetizioni con RPE ≤ 8 (o 2+ ripetizioni in riserva), aumenta (2,5 kg bilanciere/multipower, 1-2 kg manubri, il passo minimo della macchina). Se le ripetizioni calano molto tra le serie o RPE ≥ 9,5 con poche ripetizioni, mantieni o riduci. In deficit calorico privilegia la qualità e mantenere la forza.
+Rispondi SOLO con JSON:
+{"decisione":"aumenta"|"mantieni"|"riduci","carico_kg":number,"ripetizioni":string,"serie":number,"motivo":string}
+"ripetizioni" è l'obiettivo, es. "8-10". "motivo": massimo 2 frasi.`;
+  const d = await chatJson(sys, context);
+  const dec = String(d.decisione || d.decision || '').toLowerCase();
+  return {
+    decision: ['aumenta', 'mantieni', 'riduci'].includes(dec) ? dec : 'mantieni',
+    weight: num(d.carico_kg ?? d.weight),
+    reps: String(d.ripetizioni ?? d.reps ?? '').slice(0, 20),
+    sets: Math.round(num(d.serie ?? d.sets)),
+    reason: String(d.motivo || d.reason || '').slice(0, 400),
+  };
+}
+
+// Feedback generale sull'allenamento (con dati di corpo e alimentazione come contesto).
+// Risposta: {summary, good[], improve[], next[]}
+export async function trainingFeedback(context, focus = 'generale') {
+  const sys = `${COACH}
+Analizza i dati dell'utente e dai un feedback ${focus === 'sessione' ? "sulla sessione indicata, confrontandola con le precedenti" : 'sulle ultime settimane di allenamento'}.
+Collega allenamento, andamento del corpo e alimentazione quando i dati ci sono.
+Rispondi SOLO con JSON:
+{"valutazione":string,"punti_forza":[string],"da_migliorare":[string],"prossimi_passi":[string]}
+"valutazione": 2-3 frasi. Le liste: massimo 4 voci brevi ciascuna, con numeri concreti (carichi, serie, grammi) quando possibile.`;
+  const d = await chatJson(sys, context);
+  const out = {
+    summary: String(d.valutazione || d.summary || '').slice(0, 800),
+    good: strList(d.punti_forza || d.good),
+    improve: strList(d.da_migliorare || d.improve),
+    next: strList(d.prossimi_passi || d.next),
+  };
+  if (!out.summary && !out.good.length && !out.improve.length) throw new Error('Risposta AI vuota, riprova');
+  return out;
 }
