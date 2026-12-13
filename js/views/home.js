@@ -1,4 +1,5 @@
 import { all, getSetting, today } from '../db.js';
+import { weightAvg } from './body.js';
 
 export default {
   title: 'Oggi',
@@ -12,6 +13,9 @@ export default {
     const todayMeals = meals.filter(m => m.date === today());
     const kcal = todayMeals.reduce((s, m) => s + (m.kcal || 0), 0);
     const prot = todayMeals.reduce((s, m) => s + (m.protein_g || 0), 0);
+    const avg7 = weightAvg(body, 7, 0), avgPrev = weightAvg(body, 7, 7);
+    const r1 = v => (Math.round(v * 10) / 10).toLocaleString('it-IT');
+    const delta = avg7 && avgPrev ? avg7 - avgPrev : null;
     const fmt = (v, t) => (t ? `${Math.round(v)} / ${t}` : Math.round(v));
 
     el.innerHTML = `
@@ -25,10 +29,10 @@ export default {
         </div>
       </div>
       <div class="card">
-        <h2>Corpo</h2>
+        <h2><a href="#/corpo" style="color:inherit;text-decoration:none">Corpo ›</a></h2>
         <div class="grid2">
-          <div class="stat"><div class="v">${last ? last.weight + ' kg' : '—'}</div><div class="l">ultimo peso${last ? ' · ' + last.date : ''}</div></div>
-          <div class="stat"><div class="v">${last?.bodyFat ? last.bodyFat + '%' : '—'}</div><div class="l">massa grassa</div></div>
+          <div class="stat"><div class="v">${last ? r1(last.weight) + ' kg' : '—'}</div><div class="l">ultimo peso${last ? ' · ' + last.date.split('-').reverse().slice(0, 2).join('/') : ''}</div></div>
+          <div class="stat"><div class="v">${avg7 ? r1(avg7) + ' kg' : '—'}</div><div class="l">media 7 gg${delta != null ? ` · ${delta > 0 ? '+' : delta < 0 ? '−' : '±'}${r1(Math.abs(delta))} vs sett. prima` : ''}</div></div>
         </div>
       </div>`;
   },
