@@ -22,11 +22,15 @@ export default {
       ${profile.name ? '' : `<div class="card"><h2>Benvenuto 👋</h2>
         <p class="muted">Parti dalle <a href="#/impostazioni">Impostazioni</a>: profilo, obiettivi e chiave AI per la stima dei pasti.</p></div>`}
       <div class="card">
-        <h2>Oggi</h2>
+        <h2><a href="#/diario" style="color:inherit;text-decoration:none">Alimentazione di oggi ›</a></h2>
         <div class="grid2">
-          <div class="stat"><div class="v">${fmt(kcal, profile.kcalTarget)}</div><div class="l">kcal</div></div>
-          <div class="stat"><div class="v">${fmt(prot, profile.proteinTarget)}</div><div class="l">proteine (g)</div></div>
+          ${[['kcal', 'kcal', profile.kcalTarget, ''], ['protein_g', 'proteine (g)', profile.proteinTarget, 'protein_g']].map(([k, l, t, cls]) => {
+            const v = k === 'kcal' ? kcal : prot;
+            return `<div class="stat"><div class="v">${fmt(v, t)}</div><div class="l">${l}${t ? ` · ${v <= t ? 'restano ' + Math.round(t - v) : 'oltre di ' + Math.round(v - t)}` : ''}</div>
+              ${t ? `<div class="bar ${cls} ${k === 'kcal' && v > t * 1.05 ? 'over' : ''}" style="margin-top:6px"><i style="width:${Math.min(100, (v / t) * 100)}%"></i></div>` : ''}</div>`;
+          }).join('')}
         </div>
+        ${todayMeals.length ? '' : '<p class="small muted" style="margin-bottom:0"><a href="#/diario">Registra il primo pasto →</a></p>'}
       </div>
       <div class="card">
         <h2><a href="#/corpo" style="color:inherit;text-decoration:none">Corpo ›</a></h2>

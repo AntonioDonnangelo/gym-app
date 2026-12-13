@@ -61,11 +61,47 @@ export async function testConnection(cfg) {
   return out.trim();
 }
 
-// Usata nello step 3: testo libero -> stima kcal e proteine per voce.
-export async function estimateMeal(text) {
-  const sys = `Sei un nutrizionista. Stima calorie e proteine del pasto descritto dall'utente (in italiano).
-Se mancano le quantità usa porzioni tipiche italiane. Rispondi SOLO con JSON:
-{"items":[{"name":string,"quantity":string,"kcal":number,"protein_g":number}],"total_kcal":number,"total_protein_g":number,"notes":string}`;
-  const out = await chat([{ role: 'system', content: sys }, { role: 'user', content: text }], { json: true });
-  return JSON.parse(out.replace(/^```(json)?|```$/g, '').trim());
+// Estrae il primo oggetto JSON dalla risposta (alcuni modelli aggiungono testo o ```json).
+export function parseJson(text) {
+  const t = String(text).replace(/```(?:json)?/gi, '');
+  const a = t.indexOf('{'), b = t.lastIndexOf('}');
+  if (a < 0 || b < a) throw new Error('Risposta AI non valida, riprova');
+  return JSON.parse(t.slice(a, b + 1));
+}
+
+const num = v => {
+  const n = typeof v === 'string' ? parseFloat(v.replace(',', '.')) : Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * 10) / 10 : 0;
+};
+
+// Diario: testo libero -> voci con kcal, proteine, carboidrati e grassi.
+export async function estimateMeal(text, mealType = '') {
+  const sys = `Sei un nutrizionista esperto di cucina italiana. Stima i valori nutrizionali di ciò che l'utente ha mangiato.
+Regole:
+- Separa ogni alimento in una voce. Se manca la quantità usa una porzione tipica italiana e scrivila (es. "80 g crudi", "1 vasetto 150 g").
+- Pasta, riso e cereali: se non specificato, considera il peso a crudo. Considera condimenti e olio di cottura se plausibili e indicalo.
+- Usa valori medi da tabelle nutrizionali (CREA/USDA). Non inventare marche.
+- I nomi delle voci in italiano.
+Rispondi SOLO con JSON in questo formato:
+{"items":[{"name":string,"quantity":string,"kcal":number,"protein_g":number,"carbs_g":number,"fat_g":number}],"notes":string}
+In "notes" metti in una frase le ipotesi principali fatte (porzioni, condimenti).`;
+  const user = mealType ? `Pasto: ${mealType}\n${text}` : text;
+  const msgs = [{ role: 'system', content: sys }, { role: 'user', content: user }];
+  let out;
+  try {
+    out = await chat(msgs, { json: true });
+  } catch (e) {
+    // alcuni modelli/provider non supportano response_format: riprovo senza
+    if (!/Errore 4(00|22)/.test(e.message)) throw e;
+    out = await chat(msgs);
+  }
+  const data = parseJson(out);
+  const items = (Array.isArray(data.items) ? data.items : []).map(i => ({
+    name: String(i.name || i.nome || 'Alimento').slice(0, 80),
+    quantity: String(i.quantity || i.quantita || '').slice(0, 40),
+    kcal: Math.round(num(i.kcal)),
+    protein_g: num(i.protein_g), carbs_g: num(i.carbs_g), fat_g: num(i.fat_g),
+  }));
+  if (!items.length) throw new Error('L\'AI non ha riconosciuto alimenti: prova a descrivere meglio il pasto');
+  return { items, notes: String(data.notes || '').slice(0, 300) };
 }
