@@ -135,3 +135,8 @@ h3 { font-size: .95rem; margin: 18px 0 2px; padding-top: 12px; border-top: 1px s
 .fb ul { margin: 4px 0 8px; padding-left: 20px; }
 .fb li { margin: 2px 0; }
 #m-seg button, #r-seg button { padding: 7px 8px; font-size: .8rem; }
+/* iOS Safari: i campi data hanno una larghezza minima propria e sbordano dalla griglia */
+.grid2 > *, .grid3 > * { min-width: 0; }
+input[type="date"] { -webkit-appearance: none; appearance: none; min-width: 0; max-width: 100%;
+  min-height: 46px; text-align: left; display: block; }
+input[type="date"]::-webkit-date-and-time-value { text-align: left; }
