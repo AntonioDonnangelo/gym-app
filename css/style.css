@@ -140,3 +140,6 @@ h3 { font-size: .95rem; margin: 18px 0 2px; padding-top: 12px; border-top: 1px s
 input[type="date"] { -webkit-appearance: none; appearance: none; min-width: 0; max-width: 100%;
   min-height: 46px; text-align: left; display: block; }
 input[type="date"]::-webkit-date-and-time-value { text-align: left; }
+.quick { margin-top: 12px; padding: 10px; border: 1px dashed var(--line); border-radius: 10px; }
+.quick label { margin-top: 0; }
+.quick textarea { min-height: 70px; }

@@ -18,7 +18,7 @@ index.html, manifest.webmanifest, sw.js   shell PWA e offline
 css/style.css
 js/app.js          router e barra di navigazione
 js/db.js           archivio locale: settings, bodyEntries, meals, workouts
-js/ai.js           provider AI, estimateMeal(), suggestLoad(), trainingFeedback()
+js/ai.js           provider AI, estimateMeal(), parseWorkout(), suggestLoad(), trainingFeedback()
 js/training.js     calcoli allenamento (serie, 1RM stimato, passo)
 js/nutrition.js    totali macro e calcolo obiettivi (ricomposizione)
 js/views/*.js      una schermata per sezione

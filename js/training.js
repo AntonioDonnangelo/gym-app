@@ -113,3 +113,72 @@ export function sessionLine(w) {
 
 export const sessionVolume = w =>
   (w.items || []).filter(i => i.kind !== 'cardio').reduce((a, i) => a + strengthStats(i).volume, 0);
+
+// --- Inserimento da testo ---
+const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
+const numIt = v => { const n = parseFloat(String(v ?? '').replace(',', '.')); return Number.isFinite(n) && n >= 0 ? n : 0; };
+const MACHINE_HINT = /\b(machine|press|curl|extension|pulley|pec deck|hack|abductor|adductor|crunch machine)\b/i;
+const EQUIP_WORDS = [
+  [/\b(bilanciere|bil)\b/i, 'Bilanciere'], [/\b(manubri|manubrio|db)\b/i, 'Manubri'], [/\b(cavi|cavo)\b/i, 'Cavi'],
+  [/\b(multipower|smith)\b/i, 'Multipower'], [/\bcorpo libero\b/i, 'Corpo libero'], [/\b(kettlebell|kb)\b/i, 'Kettlebell'],
+];
+
+// Riusa nome e attrezzo già presenti nello storico (stesso nome ignorando maiuscole/spazi)
+export function matchKnown(name, equipment, known) {
+  const n = norm(name), e = norm(equipment);
+  const same = known.filter(k => norm(k.name) === n);
+  if (!same.length) return { name, equipment };
+  const hit = (e && same.find(k => norm(k.equipment) === e)) || (!e && same[0]) || null;
+  return hit ? { name: hit.name, equipment: hit.equipment } : { name: same[0].name, equipment };
+}
+
+// Risposta dell'AI -> elementi della sessione
+export function fromAi(list, known = []) {
+  return list.map(x => {
+    if (/cardio/i.test(x.tipo || x.type || '')) {
+      const act = String(x.attivita || x.activity || 'Altro');
+      return {
+        kind: 'cardio', name: CARDIO.find(c => norm(c) === norm(act)) || 'Altro',
+        distance: numIt(x.distanza_km ?? x.distance), seconds: parseTime(x.tempo ?? x.time), hr: Math.round(numIt(x.fc ?? x.hr)),
+        note: CARDIO.some(c => norm(c) === norm(act)) ? String(x.nota || '') : [act, x.nota].filter(Boolean).join(' · '),
+      };
+    }
+    const m = matchKnown(cap(String(x.esercizio || x.exercise || '').trim()), String(x.attrezzo || x.equipment || '').trim(), known);
+    const sets = (Array.isArray(x.serie || x.sets) ? x.serie || x.sets : [])
+      .map(s => ({ reps: Math.round(numIt(s.ripetizioni ?? s.reps)), weight: numIt(s.kg ?? s.weight), rpe: numIt(s.rpe) }))
+      .filter(s => s.reps > 0).slice(0, 20);
+    return { kind: 'strength', name: m.name.slice(0, 60), equipment: m.equipment.slice(0, 60), note: String(x.nota || x.note || '').slice(0, 200), sets };
+  }).filter(it => (it.kind === 'cardio' ? it.distance || it.seconds : it.name));
+}
+
+// Riconoscimento senza AI dei formati più comuni, una riga (o voce separata da ;) per esercizio:
+//   "lat machine 3x12 29kg", "panca 4x8 @ 60", "squat 5x5 100 kg rpe 8", "corsa 5 km 27:30"
+export function parseWorkoutLocal(text, known = []) {
+  const out = [];
+  for (const raw of String(text).split(/[\n;]+/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const cardio = CARDIO.find(c => new RegExp(`^${c}\\b`, 'i').test(line)) || (/^(run|corsetta)\b/i.test(line) ? 'Corsa' : null);
+    if (cardio) {
+      const km = line.match(/(\d+(?:[.,]\d+)?)\s*km\b/i), tm = line.match(/(\d{1,2}(?::\d{2}){1,2})|(\d+)\s*(?:min|')/i);
+      out.push({ kind: 'cardio', name: cardio, distance: km ? numIt(km[1]) : 0,
+        seconds: tm ? (tm[1] ? parseTime(tm[1]) : Number(tm[2]) * 60) : 0, hr: 0, note: '' });
+      continue;
+    }
+    const sx = line.match(/(\d+)\s*[x×*]\s*(\d+)/i);
+    if (!sx) continue;
+    let name = line.slice(0, sx.index).replace(/[:\-–,]+\s*$/, '').trim();
+    const rest = line.slice(sx.index + sx[0].length);
+    const w = rest.match(/(?:@|a|con)?\s*(\d+(?:[.,]\d+)?)\s*(?:kg|chili|kili)?/i);
+    const rpe = rest.match(/rpe\s*(\d+(?:[.,]\d)?)/i);
+    let equipment = '';
+    for (const [re, label] of EQUIP_WORDS) if (re.test(name)) { equipment = label; name = name.replace(re, '').replace(/\s+(con|al|ai|alla|alle)\s*$/i, '').trim(); }
+    if (!equipment && MACHINE_HINT.test(name)) equipment = 'Macchina';
+    if (!name) continue;
+    const weight = w && !(rpe && rpe.index <= w.index) ? numIt(w[1]) : 0;
+    const m = matchKnown(cap(name), equipment, known);
+    out.push({ kind: 'strength', name: m.name, equipment: m.equipment, note: '',
+      sets: Array.from({ length: Math.min(Number(sx[1]), 20) }, () => ({ reps: Number(sx[2]), weight, rpe: rpe ? numIt(rpe[1]) : 0 })) });
+  }
+  return out;
+}
