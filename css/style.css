@@ -143,3 +143,5 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
 .quick { margin-top: 12px; padding: 10px; border: 1px dashed var(--line); border-radius: 10px; }
 .quick label { margin-top: 0; }
 .quick textarea { min-height: 70px; }
+.card.just { border-color: var(--accent); }
+#flash { margin-top: 0; }
