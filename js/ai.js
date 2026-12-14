@@ -37,23 +37,68 @@ function resolve(cfg) {
   };
 }
 
-export async function chat(messages, { json = false, cfg } = {}) {
-  const { baseUrl, model, apiKey } = resolve(cfg || (await getAiConfig()));
-  if (!apiKey) throw new Error('Inserisci la chiave API nelle Impostazioni');
-  if (!baseUrl || !model) throw new Error('Configura URL e modello nelle Impostazioni');
+// Modelli di riserva (stesso provider) se il modello scelto è sovraccarico o ha finito la quota gratuita.
+// Uso gli alias "latest" di Google, che puntano sempre a un modello attivo.
+const BACKUP_MODELS = {
+  gemini: ['gemini-flash-lite-latest', 'gemini-flash-latest'],
+  groq: ['llama-3.1-8b-instant'],
+};
+const wait = ms => new Promise(r => setTimeout(r, ms));
+
+// Messaggio breve in italiano al posto del JSON di errore del provider
+function friendlyError(status, txt) {
+  const msg = {
+    400: 'Richiesta non accettata dal modello: controlla il nome del modello nelle Impostazioni',
+    401: 'Chiave API non valida: controllala nelle Impostazioni',
+    403: 'Chiave API non autorizzata per questo modello: controllala nelle Impostazioni',
+    404: 'Modello non trovato: controlla il nome del modello nelle Impostazioni',
+    429: 'Limite gratuito dell\'AI raggiunto per ora, riprova tra un minuto',
+  }[status] || (status >= 500 ? 'Il servizio AI è sovraccarico in questo momento, riprova tra poco' : `Errore del servizio AI (${status})`);
+  const e = new Error(msg);
+  e.status = status;
+  e.detail = String(txt || '').slice(0, 300);
+  return e;
+}
+
+async function callOnce({ baseUrl, model, apiKey }, messages, json) {
   const body = { model, messages, temperature: 0.2 };
   if (json) body.response_format = { type: 'json_object' };
-  const res = await fetch(`${baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const txt = await res.text().catch(() => '');
-    throw new Error(`Errore ${res.status}: ${txt.slice(0, 200)}`);
+  let res;
+  try {
+    res = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error('Connessione al servizio AI non riuscita (sei offline?)');
   }
+  if (!res.ok) throw friendlyError(res.status, await res.text().catch(() => ''));
   const data = await res.json();
   return data.choices?.[0]?.message?.content ?? '';
+}
+
+export async function chat(messages, { json = false, cfg } = {}) {
+  cfg = cfg || (await getAiConfig());
+  const main = resolve(cfg);
+  if (!main.apiKey) throw new Error('Inserisci la chiave API nelle Impostazioni');
+  if (!main.baseUrl || !main.model) throw new Error('Configura URL e modello nelle Impostazioni');
+  const models = [main.model, ...(BACKUP_MODELS[cfg.provider] || []).filter(m => m !== main.model)];
+  let last;
+  for (const [i, model] of models.entries()) {
+    // sul modello principale riprovo una volta dopo una breve pausa (i sovraccarichi di solito durano poco)
+    for (let attempt = 0; attempt < (i === 0 ? 2 : 1); attempt++) {
+      try {
+        return await callOnce({ ...main, model }, messages, json);
+      } catch (e) {
+        last = e;
+        const busy = e.status === 429 || e.status >= 500;
+        if (!busy) throw e;
+        if (attempt === 0 && i === 0 && e.status !== 429) await wait(1500); else break;
+      }
+    }
+  }
+  throw last;
 }
 
 export async function testConnection(cfg) {
@@ -76,7 +121,7 @@ async function chatJson(sys, user) {
   try {
     out = await chat(msgs, { json: true });
   } catch (e) {
-    if (!/Errore 4(00|22)/.test(e.message)) throw e;
+    if (e.status !== 400 && e.status !== 422) throw e;
     out = await chat(msgs);
   }
   return parseJson(out);
