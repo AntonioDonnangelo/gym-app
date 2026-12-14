@@ -18,7 +18,7 @@ const fmtDay = d => {
   if (d === shift(today(), -1)) return 'Ieri';
   return new Date(d + 'T12:00:00').toLocaleDateString('it-IT', { weekday: 'short', day: 'numeric', month: 'short' });
 };
-const aiErr = e => (e.message.includes('Failed to fetch') ? 'Connessione al provider AI non riuscita (sei offline?)' : e.message);
+const aiErr = e => e.message;
 
 const newStrength = (name = '', equipment = '') => ({ kind: 'strength', name, equipment, note: '', sets: [{ reps: 0, weight: 0, rpe: 0 }] });
 const newCardio = () => ({ kind: 'cardio', name: 'Corsa', distance: 0, seconds: 0, hr: 0, note: '' });
@@ -320,7 +320,7 @@ function renderSession({ pane, workouts, ai, rerender }) {
         list = fromAi(await parseWorkout(text, known, CARDIO), known);
       } catch (err) {
         list = parseWorkoutLocal(text, known);
-        note = ` (AI non disponibile: ${aiErr(err)}. Ho usato il riconoscimento semplice.)`;
+        note = ` (${aiErr(err)}: ho usato il riconoscimento semplice, controlla bene i numeri.)`;
       } finally {
         b.disabled = false; b.textContent = '✨ Aggiungi con AI';
       }

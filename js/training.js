@@ -151,34 +151,65 @@ export function fromAi(list, known = []) {
   }).filter(it => (it.kind === 'cardio' ? it.distance || it.seconds : it.name));
 }
 
-// Riconoscimento senza AI dei formati più comuni, una riga (o voce separata da ;) per esercizio:
-//   "lat machine 3x12 29kg", "panca 4x8 @ 60", "squat 5x5 100 kg rpe 8", "corsa 5 km 27:30"
+// Riconoscimento senza AI dei formati più comuni, una riga (o voce separata da ; o ,) per esercizio:
+//   "lat machine 3x12 29kg", "panca 4x8 @ 60", "squat 5x5 100 kg rpe 8", "leg press 12x3 130" (rip × serie),
+//   "corsa 5 km 27:30", "camminata 10 min 5 km/h", "corsa 30'"
+const cardioOf = seg => CARDIO.find(c => new RegExp(`^${c}\\b`, 'i').test(seg)) || (/^(run|corsetta|tapis)\b/i.test(seg) ? (/^tapis/i.test(seg) ? 'Tapis roulant' : 'Corsa') : null);
+const SETS_RE = /(\d+)\s*[x×*]\s*(\d+)/i;
+
+function parseCardio(name, seg) {
+  const t = seg.replace(/km\s*\/\s*h|km\/ora|kmh/gi, 'KMH');
+  const kmh = t.match(/(\d+(?:[.,]\d+)?)\s*KMH/);
+  const km = t.match(/(\d+(?:[.,]\d+)?)\s*km\b/i);
+  const m = !km && t.match(/(\d+)\s*m(?:etri)?\b(?!in)/i);
+  let seconds = 0;
+  const clock = t.match(/\b(\d{1,2}(?::\d{2}){1,2})\b/);
+  const hours = t.match(/(\d+(?:[.,]\d+)?)\s*(?:h|ore|ora)\b/i);
+  const mins = t.match(/(\d+(?:[.,]\d+)?)\s*(?:min(?:uti)?\b|['’′])/i);
+  if (clock) seconds = parseTime(clock[1]);
+  else seconds = (hours ? numIt(hours[1]) * 3600 : 0) + (mins ? numIt(mins[1]) * 60 : 0);
+  let distance = km ? numIt(km[1]) : m ? numIt(m[1]) / 1000 : 0;
+  if (!distance && kmh && seconds) distance = Math.round(numIt(kmh[1]) * (seconds / 3600) * 100) / 100;
+  return { kind: 'cardio', name, distance, seconds: Math.round(seconds), hr: 0, note: kmh ? `${kmh[1]} km/h` : '' };
+}
+
 export function parseWorkoutLocal(text, known = []) {
   const out = [];
-  for (const raw of String(text).split(/[\n;]+/)) {
-    const line = raw.trim();
-    if (!line) continue;
-    const cardio = CARDIO.find(c => new RegExp(`^${c}\\b`, 'i').test(line)) || (/^(run|corsetta)\b/i.test(line) ? 'Corsa' : null);
+  // separo per riga e ;, poi per virgola solo se il pezzo dopo inizia un nuovo esercizio
+  const segs = [];
+  for (const line of String(text).split(/[\n;]+/)) {
+    for (const part of line.split(',')) {
+      const p = part.trim();
+      if (!p) continue;
+      if (segs.length && !segs.at(-1).end && !SETS_RE.test(p) && !cardioOf(p)) segs.at(-1).note.push(p);
+      else segs.push({ text: p, note: [] });
+    }
+    if (segs.length) segs.at(-1).end = true;
+  }
+  for (const { text: seg, note } of segs) {
+    const cardio = cardioOf(seg);
     if (cardio) {
-      const km = line.match(/(\d+(?:[.,]\d+)?)\s*km\b/i), tm = line.match(/(\d{1,2}(?::\d{2}){1,2})|(\d+)\s*(?:min|')/i);
-      out.push({ kind: 'cardio', name: cardio, distance: km ? numIt(km[1]) : 0,
-        seconds: tm ? (tm[1] ? parseTime(tm[1]) : Number(tm[2]) * 60) : 0, hr: 0, note: '' });
+      const c = parseCardio(cardio, seg);
+      c.note = [c.note, ...note].filter(Boolean).join(' · ');
+      if (c.distance || c.seconds) out.push(c);
       continue;
     }
-    const sx = line.match(/(\d+)\s*[x×*]\s*(\d+)/i);
+    const sx = seg.match(SETS_RE);
     if (!sx) continue;
-    let name = line.slice(0, sx.index).replace(/[:\-–,]+\s*$/, '').trim();
-    const rest = line.slice(sx.index + sx[0].length);
-    const w = rest.match(/(?:@|a|con)?\s*(\d+(?:[.,]\d+)?)\s*(?:kg|chili|kili)?/i);
+    let [nSets, reps] = [Number(sx[1]), Number(sx[2])];
+    // "12x3" scritto come ripetizioni × serie: più di 8 serie con poche ripetizioni è quasi sempre invertito
+    if (nSets > 8 && reps <= 6) [nSets, reps] = [reps, nSets];
+    let name = seg.slice(0, sx.index).replace(/[:\-–,]+\s*$/, '').trim();
+    const rest = seg.slice(sx.index + sx[0].length);
     const rpe = rest.match(/rpe\s*(\d+(?:[.,]\d)?)/i);
+    const w = rest.replace(/rpe\s*\d+(?:[.,]\d)?/i, '').match(/(\d+(?:[.,]\d+)?)\s*(?:kg|chili|kili)?/i);
     let equipment = '';
     for (const [re, label] of EQUIP_WORDS) if (re.test(name)) { equipment = label; name = name.replace(re, '').replace(/\s+(con|al|ai|alla|alle)\s*$/i, '').trim(); }
     if (!equipment && MACHINE_HINT.test(name)) equipment = 'Macchina';
     if (!name) continue;
-    const weight = w && !(rpe && rpe.index <= w.index) ? numIt(w[1]) : 0;
     const m = matchKnown(cap(name), equipment, known);
-    out.push({ kind: 'strength', name: m.name, equipment: m.equipment, note: '',
-      sets: Array.from({ length: Math.min(Number(sx[1]), 20) }, () => ({ reps: Number(sx[2]), weight, rpe: rpe ? numIt(rpe[1]) : 0 })) });
+    out.push({ kind: 'strength', name: m.name, equipment: m.equipment, note: note.join(', '),
+      sets: Array.from({ length: Math.min(nSets, 20) }, () => ({ reps, weight: w ? numIt(w[1]) : 0, rpe: rpe ? numIt(rpe[1]) : 0 })) });
   }
   return out;
 }
