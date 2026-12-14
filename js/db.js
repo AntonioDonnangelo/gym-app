@@ -36,7 +36,7 @@ async function tx(store, mode, fn) {
   return new Promise((resolve, reject) => {
     const t = db.transaction(store, mode);
     const result = fn(t.objectStore(store));
-    t.oncomplete = () => resolve(result?.result ?? result);
+    t.oncomplete = () => resolve(result instanceof IDBRequest ? result.result : result);
     t.onerror = () => reject(t.error);
   });
 }
@@ -69,6 +69,7 @@ export async function exportAll() {
   const settings = {};
   for (const k of settingsKeys) settings[k] = await getSetting(k);
   delete settings.ai; // la chiave API non finisce nei backup
+  delete settings.workoutDraft; // bozza della sessione in corso
   const data = { app: 'palestra', version: DB_VERSION, exportedAt: new Date().toISOString(), settings };
   for (const name of STORES) data[name] = await all(name);
   return data;

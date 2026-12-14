@@ -1,9 +1,9 @@
 // Service worker: l'app funziona anche offline.
 // Strategia stale-while-revalidate per i file dell'app; le chiamate API esterne non passano dalla cache.
-const CACHE = 'palestra-v3';
+const CACHE = 'palestra-v4';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/style.css',
-  'js/app.js', 'js/db.js', 'js/ai.js', 'js/chart.js', 'js/nutrition.js',
+  'js/app.js', 'js/db.js', 'js/ai.js', 'js/chart.js', 'js/nutrition.js', 'js/training.js',
   'js/views/home.js', 'js/views/body.js', 'js/views/diary.js', 'js/views/training.js', 'js/views/settings.js',
   'icons/icon-192.png', 'icons/icon-512.png',
 ];

@@ -105,8 +105,38 @@ details { margin-top: 12px; } summary { cursor: pointer; color: var(--accent); f
 .wday.sel .wbar i { opacity: 1; }
 .wbar i.over { background: var(--danger); }
 .wbar b { position: absolute; left: -20%; right: -20%; border-top: 1px dashed var(--muted); }
+/* Allenamento */
+.mt6 { margin-top: 6px; }
+h3 { font-size: .95rem; margin: 18px 0 2px; padding-top: 12px; border-top: 1px solid var(--line); }
+.grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.grid3 label { font-size: .78rem; }
+.grid3 .stat .v { font-size: 1.15rem; }
+.seg.tabs { display: flex; margin-bottom: 14px; }
+.seg.tabs button { flex: 1; padding: 10px; font-size: .95rem; }
+.ex { border: 1px solid var(--line); border-radius: 10px; padding: 10px; margin-top: 10px; }
+.ex .inline button { padding: 6px 12px; }
+.ex .inline input { font-weight: 600; }
+.prev { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.prev:empty { display: none; }
+.prev .row.tight { margin: 0; }
+.prev button, .ex .row.tight button { padding: 7px 11px; font-size: .85rem; }
+.ex .row.tight input { flex: 1; min-width: 120px; padding: 8px 10px; }
+.set-h, .set { display: grid; grid-template-columns: 22px 1fr 1fr 1fr 34px; gap: 6px; align-items: center; }
+.set-h { margin-top: 8px; }
+.set { margin-top: 4px; }
+.set input { padding: 8px 6px; text-align: center; min-width: 0; }
+.set button { padding: 6px 0; }
+.feel { display: flex; gap: 6px; }
+.feel button { flex: 1; font-size: 1.3rem; padding: 6px 0; filter: grayscale(1); opacity: .55; }
+.feel button.active { filter: none; opacity: 1; border-color: var(--accent); }
+.ai-out { margin-top: 8px; padding: 10px 12px; background: var(--bg); border-radius: 10px; border-left: 3px solid var(--line); }
+.ai-out.up { border-left-color: var(--accent); } .ai-out.down { border-left-color: var(--danger); } .ai-out.same { border-left-color: #fbbf24; }
+.ai-out.err { color: var(--danger); }
+.fb ul { margin: 4px 0 8px; padding-left: 20px; }
+.fb li { margin: 2px 0; }
+#m-seg button, #r-seg button { padding: 7px 8px; font-size: .8rem; }
 /* iOS Safari: i campi data hanno una larghezza minima propria e sbordano dalla griglia */
-.grid2 > * { min-width: 0; }
+.grid2 > *, .grid3 > * { min-width: 0; }
 input[type="date"] { -webkit-appearance: none; appearance: none; min-width: 0; max-width: 100%;
   min-height: 46px; text-align: left; display: block; }
 input[type="date"]::-webkit-date-and-time-value { text-align: left; }

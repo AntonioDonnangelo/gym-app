@@ -10,7 +10,7 @@ const routes = [
   { path: 'home', icon: '🏠', label: 'Home', view: home },
   { path: 'corpo', icon: '📏', label: 'Corpo', view: body },
   { path: 'diario', icon: '🍽️', label: 'Diario', view: diary },
-  { path: 'allenamento', icon: '🏋️', label: 'Carichi', view: training },
+  { path: 'allenamento', icon: '🏋️', label: 'Allenamento', view: training },
   { path: 'impostazioni', icon: '⚙️', label: 'Impostazioni', view: settings },
 ];
 

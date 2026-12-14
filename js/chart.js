@@ -3,6 +3,7 @@
 //  - points: misurazioni (punti)
 //  - avg: media mobile (linea); se assente la linea unisce i punti
 //  - target: valore obiettivo (linea tratteggiata), opzionale
+//  - fmt: formattazione dei valori (default numero con 1 decimale), es. passo 5:30
 
 const NS = 'http://www.w3.org/2000/svg';
 const DAY = 86400000;
@@ -32,7 +33,7 @@ function el(name, attrs = {}, parent) {
 export function lineChart(container, opts) {
   container.innerHTML = '';
   container.classList.add('chart');
-  const { points, avg, unit = '', target = null, avgLabel = 'Media 7 giorni' } = opts;
+  const { points, avg, unit = '', target = null, avgLabel = 'Media 7 giorni', fmt = fmtNum } = opts;
   if (!points.length) {
     container.innerHTML = '<p class="muted small">Nessun dato in questo periodo.</p>';
     return;
@@ -55,7 +56,7 @@ export function lineChart(container, opts) {
   // griglia e asse Y
   for (const v of ticks) {
     el('line', { x1: pad.l, x2: W - pad.r, y1: Y(v), y2: Y(v), class: 'grid' }, svg);
-    el('text', { x: pad.l - 6, y: Y(v) + 4, 'text-anchor': 'end', class: 'axis' }, svg).textContent = fmtNum(v);
+    el('text', { x: pad.l - 6, y: Y(v) + 4, 'text-anchor': 'end', class: 'axis' }, svg).textContent = fmt(v);
   }
   // asse X: 2-4 date
   const nX = Math.min(4, points.length);
@@ -70,7 +71,7 @@ export function lineChart(container, opts) {
   // obiettivo
   if (target != null) {
     el('line', { x1: pad.l, x2: W - pad.r, y1: Y(target), y2: Y(target), class: 'target' }, svg);
-    el('text', { x: W - pad.r, y: Y(target) - 5, 'text-anchor': 'end', class: 'axis' }, svg).textContent = `obiettivo ${fmtNum(target)}`;
+    el('text', { x: W - pad.r, y: Y(target) - 5, 'text-anchor': 'end', class: 'axis' }, svg).textContent = `obiettivo ${fmt(target)}`;
   }
   // linea
   if (line.length > 1) {
@@ -99,14 +100,14 @@ export function lineChart(container, opts) {
     hi.setAttribute('cx', x); hi.setAttribute('cy', Y(best.value)); hi.setAttribute('visibility', 'visible');
     tip.replaceChildren();
     const v = document.createElement('strong');
-    v.textContent = `${fmtNum(best.value)} ${unit}`;
+    v.textContent = `${fmt(best.value)} ${unit}`;
     const d = document.createElement('span');
     d.textContent = ' · ' + fmtDate(best.date);
     tip.append(v, d);
     if (avgBy.has(best.date)) {
       const a = document.createElement('div');
       a.className = 'muted';
-      a.textContent = `${avgLabel}: ${fmtNum(avgBy.get(best.date))} ${unit}`;
+      a.textContent = `${avgLabel}: ${fmt(avgBy.get(best.date))} ${unit}`;
       tip.append(a);
     }
     tip.hidden = false;
