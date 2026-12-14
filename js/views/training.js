@@ -1,11 +1,12 @@
 import { all, put, remove, getSetting, setSetting, today } from '../db.js';
-import { getAiConfig, suggestLoad, trainingFeedback } from '../ai.js';
+import { getAiConfig, suggestLoad, trainingFeedback, parseWorkout } from '../ai.js';
 import { lineChart } from '../chart.js';
 import { weightAvg } from './body.js';
 import { sumMacros } from '../nutrition.js';
 import {
   EXERCISES, EQUIPMENT, CARDIO, FEEL, FEEL_LABEL, exKey, kg, validSets, strengthStats, setsText,
   parseTime, fmtTime, usesPace, pace, speed, fmtPace, cardioText, historyOf, sessionLine, sessionVolume,
+  fromAi, parseWorkoutLocal, itemText,
 } from '../training.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -139,6 +140,12 @@ function renderSession({ pane, workouts, ai, rerender }) {
       <div class="grid2">
         <div><label>Data</label><input type="date" name="date" value="${d.date}" max="${today()}" required></div>
         <div><label>Nome (opz.)</label><input name="title" list="dl-title" value="${esc(d.title)}" placeholder="es. Push, Gambe"></div>
+      </div>
+      <div class="quick">
+        <label for="q-text">Scrivi cosa hai fatto</label>
+        <textarea id="q-text" maxlength="1500" rows="3" placeholder="es. lat machine 3x12 29kg&#10;panca piana bilanciere 4x8 60kg, ultima a cedimento&#10;corsa 5 km 27:30"></textarea>
+        <div class="row tight mt6"><button type="button" class="primary" id="q-go">${ai.apiKey ? '✨ Aggiungi con AI' : 'Aggiungi'}</button></div>
+        <div class="msg" id="m-q"></div>
       </div>
       <div id="items"></div>
       <div class="row">
@@ -285,6 +292,46 @@ function renderSession({ pane, workouts, ai, rerender }) {
     } else return;
     persistDraft();
     drawItems();
+  });
+
+  // --- Inserimento da testo libero ---
+  const known = [];
+  for (const w of [...workouts].reverse()) for (const it of w.items || []) {
+    if (it.kind !== 'cardio' && !known.some(k => exKey({ ...k, kind: 'strength' }) === exKey(it))) known.push({ name: it.name, equipment: it.equipment || '' });
+  }
+  const qsay = (t, ok = true) => { const m = $('#m-q'); m.textContent = t; m.className = 'msg ' + (ok ? 'ok' : 'err'); };
+  const addParsed = list => {
+    for (const it of list) {
+      if (it.kind !== 'cardio' && !it.sets.length) it.sets.push({ reps: 0, weight: 0, rpe: 0 });
+      // se l'esercizio è già nella sessione ma ancora vuoto, lo riempio invece di duplicarlo
+      const empty = d.items.findIndex(x => exKey(x) === exKey(it) && (x.kind === 'cardio' ? !x.distance && !x.seconds : !validSets(x).length));
+      if (empty >= 0) d.items[empty] = it; else d.items.push(it);
+    }
+    persistDraft(); drawItems();
+  };
+  $('#q-go').addEventListener('click', async () => {
+    const text = $('#q-text').value.trim();
+    if (!text) return qsay('Scrivi prima gli esercizi, es. "lat machine 3x12 29kg"', false);
+    const b = $('#q-go');
+    let list = [], note = '';
+    if (ai.apiKey) {
+      b.disabled = true; b.textContent = 'Interpreto…'; qsay('');
+      try {
+        list = fromAi(await parseWorkout(text, known, CARDIO), known);
+      } catch (err) {
+        list = parseWorkoutLocal(text, known);
+        note = ` (AI non disponibile: ${aiErr(err)}. Ho usato il riconoscimento semplice.)`;
+      } finally {
+        b.disabled = false; b.textContent = '✨ Aggiungi con AI';
+      }
+    } else list = parseWorkoutLocal(text, known);
+    if (!list.length) {
+      return qsay(ai.apiKey ? `Non ho riconosciuto esercizi, prova a riscriverlo.${note}`
+        : 'Non ho riconosciuto il formato. Usa una riga per esercizio, es. "lat machine 3x12 29kg", oppure aggiungi una chiave AI nelle Impostazioni per scrivere liberamente.', false);
+    }
+    addParsed(list);
+    $('#q-text').value = '';
+    qsay(`Aggiunto: ${list.map(itemText).join(' · ')}. Controlla qui sotto e salva.${note}`);
   });
 
   $('#add-ex').addEventListener('click', () => {

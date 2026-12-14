@@ -156,3 +156,22 @@ Rispondi SOLO con JSON:
   if (!out.summary && !out.good.length && !out.improve.length) throw new Error('Risposta AI vuota, riprova');
   return out;
 }
+
+// Allenamento: testo libero -> esercizi con serie/ripetizioni/kg e attività cardio.
+// known: [{name, equipment}] esercizi già usati, per riusare gli stessi nomi (lo storico resta unito).
+export async function parseWorkout(text, known = [], cardioTypes = []) {
+  const sys = `Trasformi la descrizione di un allenamento in palestra in dati strutturati. Testo in italiano, spesso abbreviato.
+Notazioni comuni: "3x12 29kg" = 3 serie da 12 ripetizioni con 29 kg; "12-10-8 a 30/35/40" = serie con carichi diversi; "4x8 @RPE8"; "corpo libero" = kg 0; "+10kg" alle trazioni = zavorra 10 kg.
+Regole:
+- Un elemento per esercizio. Espandi le serie: "3x12 29kg" -> 3 voci {"ripetizioni":12,"kg":29}.
+- "esercizio": nome standard italiano con iniziale maiuscola (es. "Lat machine", "Panca piana", "Leg press"). Se corrisponde a uno degli esercizi già usati dall'utente, usa ESATTAMENTE quel nome e quell'attrezzo.
+- "attrezzo": Bilanciere, Manubri, Macchina, Cavi, Multipower, Corpo libero, Kettlebell, oppure il macchinario specifico se indicato (es. "Leg press 45°"). Per lat machine, leg press, chest press ecc. usa "Macchina" se non specificato. Stringa vuota se non deducibile.
+- Cardio (corsa, bici, tapis roulant...): tipo "cardio", "attivita" tra: ${cardioTypes.join(', ') || 'Corsa, Bici, Camminata, Altro'}; distanza in km, tempo come "mm:ss" o "h:mm:ss".
+- Non inventare numeri che non ci sono: se manca un valore metti 0.
+- "nota": dettagli utili non numerici (es. "presa stretta", "ultima serie a cedimento"), altrimenti "".
+Rispondi SOLO con JSON:
+{"items":[{"tipo":"forza","esercizio":string,"attrezzo":string,"serie":[{"ripetizioni":number,"kg":number,"rpe":number}],"nota":string} | {"tipo":"cardio","attivita":string,"distanza_km":number,"tempo":string,"fc":number,"nota":string}]}`;
+  const ex = known.slice(0, 80).map(k => `${k.name}${k.equipment ? ` | ${k.equipment}` : ''}`).join('\n');
+  const data = await chatJson(sys, `${ex ? `Esercizi già usati (nome | attrezzo):\n${ex}\n\n` : ''}Allenamento:\n${text}`);
+  return Array.isArray(data.items) ? data.items : [];
+}
