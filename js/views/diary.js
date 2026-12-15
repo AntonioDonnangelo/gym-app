@@ -33,6 +33,8 @@ export default {
     const tot = sumMacros(dayMeals);
     let editing = null; // pasto in modifica
     let items = [];     // voci nell'editor
+    // più pasti nella stessa descrizione (es. "colazione: … cena: …"): ogni voce ha il suo pasto
+    const multi = () => !editing && items.some(i => i.meal);
 
     el.innerHTML = `
       <div class="daynav">
@@ -100,7 +102,8 @@ export default {
           <button type="button" data-rm="${i}" aria-label="Rimuovi voce">✕</button>
         </div>
         <div class="item-grid">
-          <div><label>Quantità</label><input data-f="quantity" value="${esc(it.quantity)}" placeholder="es. 100 g"></div>
+          ${multi() ? `<div class="meal-sel"><label>Pasto</label><select data-f="meal">${TYPES.map(t => `<option ${t === (it.meal || form.type.value) ? 'selected' : ''}>${t}</option>`).join('')}</select></div>` : ''}
+          <div class="qty"><label>Quantità</label><input data-f="quantity" value="${esc(it.quantity)}" placeholder="es. 100 g"></div>
           ${[['kcal', 'kcal'], ['protein_g', 'Prot. g'], ['carbs_g', 'Carb. g'], ['fat_g', 'Grassi g']].map(([f, l]) =>
             `<div><label>${l}</label><input data-f="${f}" type="number" step="${f === 'kcal' ? 1 : 0.1}" min="0" inputmode="decimal" value="${it[f] ?? ''}"></div>`).join('')}
         </div></div>`).join('') || '<p class="muted small">Nessuna voce: aggiungine una.</p>';
@@ -121,7 +124,7 @@ export default {
       if (rm) { items.splice(Number(rm.dataset.rm), 1); drawItems(); }
     });
     $('#b-add').addEventListener('click', () => {
-      items.push({ name: '', quantity: '', kcal: 0, protein_g: 0, carbs_g: 0, fat_g: 0 });
+      items.push({ name: '', quantity: '', meal: multi() ? items.at(-1).meal || form.type.value : undefined, kcal: 0, protein_g: 0, carbs_g: 0, fat_g: 0 });
       drawItems();
       $('#items .item:last-child input')?.focus();
     });
@@ -150,8 +153,14 @@ export default {
       say('');
       try {
         const res = await estimateMeal(text, form.type.value);
+        // se il testo nomina più pasti, le voci senza pasto vanno in quello selezionato
+        const groups = new Set(res.items.map(i => i.meal || form.type.value));
+        if (groups.size < 2) res.items.forEach(i => delete i.meal);
+        else res.items.forEach(i => { i.meal ||= form.type.value; });
         openEditor(res.items, res.notes ? `Ipotesi AI: ${res.notes}` : '');
-        say('Stima pronta: controlla e correggi i valori prima di salvare.');
+        say(groups.size > 1
+          ? `Ho diviso in ${groups.size} pasti (${TYPES.filter(t => groups.has(t)).join(', ')}): controlla e correggi prima di salvare.`
+          : 'Stima pronta: controlla e correggi i valori prima di salvare.');
       } catch (err) {
         say(err.message.includes('Failed to fetch') ? 'Connessione al provider AI non riuscita (sei offline?)' : err.message, false);
       } finally {
@@ -170,23 +179,33 @@ export default {
         .map(it => ({ ...it, name: String(it.name).trim() || 'Alimento', quantity: String(it.quantity || '').trim() }))
         .filter(it => FIELDS.some(f => it[f] > 0));
       if (!clean.length) return say('Inserisci almeno una voce con dei valori', false);
-      const t = sumMacros(clean);
-      const rec = {
-        date: editing?.date || day,
-        type: form.type.value,
-        text: form.text.value.trim(),
-        items: clean,
-        kcal: Math.round(t.kcal),
-        protein_g: Math.round(t.protein_g * 10) / 10,
-        carbs_g: Math.round(t.carbs_g * 10) / 10,
-        fat_g: Math.round(t.fat_g * 10) / 10,
-        notes: $('#ai-notes').hidden ? '' : $('#ai-notes').textContent,
-        createdAt: editing?.createdAt || new Date().toISOString(),
-      };
-      if (editing) rec.id = editing.id;
-      await put('meals', rec);
+      const isMulti = multi();
+      // un record per pasto
+      const groups = new Map();
+      for (const { meal, ...it } of clean) {
+        const type = (isMulti && meal) || form.type.value;
+        groups.set(type, [...(groups.get(type) || []), it]);
+      }
+      const now = new Date().toISOString();
+      for (const [type, list] of groups) {
+        const t = sumMacros(list);
+        const rec = {
+          date: editing?.date || day,
+          type,
+          text: groups.size > 1 ? list.map(i => [i.quantity, i.name].filter(Boolean).join(' ')).join(', ') : form.text.value.trim(),
+          items: list,
+          kcal: Math.round(t.kcal),
+          protein_g: Math.round(t.protein_g * 10) / 10,
+          carbs_g: Math.round(t.carbs_g * 10) / 10,
+          fat_g: Math.round(t.fat_g * 10) / 10,
+          notes: $('#ai-notes').hidden ? '' : $('#ai-notes').textContent,
+          createdAt: editing?.createdAt || now,
+        };
+        if (editing) rec.id = editing.id;
+        await put('meals', rec);
+      }
       await this.render(el);
-      say(editing ? 'Pasto aggiornato' : 'Pasto salvato');
+      say(editing ? 'Pasto aggiornato' : groups.size > 1 ? `Salvati ${groups.size} pasti: ${TYPES.filter(t => groups.has(t)).join(', ')}` : 'Pasto salvato');
     });
 
     // --- Pasti del giorno ---

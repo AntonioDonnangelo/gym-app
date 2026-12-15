@@ -89,10 +89,12 @@ details { margin-top: 12px; } summary { cursor: pointer; color: var(--accent); f
 .item { border: 1px solid var(--line); border-radius: 10px; padding: 10px; margin-bottom: 8px; }
 .item .inline button { padding: 6px 12px; }
 .item-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-.item-grid > div:first-child { grid-column: span 4; }
+.item-grid .qty { grid-column: span 4; }
+.item-grid .meal-sel { grid-column: span 2; } .item-grid .meal-sel + .qty { grid-column: span 2; }
+.item-grid select { padding: 8px 6px; }
 .item-grid label { margin: 6px 0 2px; font-size: .75rem; }
 .item-grid input { padding: 8px 6px; min-width: 0; }
-@media (min-width: 520px) { .item-grid { grid-template-columns: 1.6fr repeat(4, 1fr); } .item-grid > div:first-child { grid-column: auto; } }
+@media (min-width: 520px) { .item-grid { grid-template-columns: 1.6fr repeat(4, 1fr); } .item-grid .qty, .item-grid .meal-sel + .qty { grid-column: auto; } .item-grid .meal-sel { grid-column: span 5; } }
 .sum { margin-top: 10px; padding: 10px 12px; background: var(--bg); border-radius: 10px; font-size: .92rem; }
 .meal-h { display: flex; justify-content: space-between; align-items: baseline; }
 .meal-item { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }

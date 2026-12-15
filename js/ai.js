@@ -132,6 +132,16 @@ const num = v => {
   return Number.isFinite(n) && n >= 0 ? Math.round(n * 10) / 10 : 0;
 };
 
+// Nome del pasto normalizzato (Colazione/Pranzo/Spuntino/Cena) o null
+export function mealName(v) {
+  const t = String(v || '').toLowerCase();
+  if (/colaz/.test(t)) return 'Colazione';
+  if (/pranz/.test(t)) return 'Pranzo';
+  if (/spunt|merend|snack/.test(t)) return 'Spuntino';
+  if (/cena/.test(t)) return 'Cena';
+  return null;
+}
+
 // Diario: testo libero -> voci con kcal, proteine, carboidrati e grassi.
 export async function estimateMeal(text, mealType = '') {
   const sys = `Sei un nutrizionista esperto di cucina italiana. Stima i valori nutrizionali di ciò che l'utente ha mangiato.
@@ -140,14 +150,16 @@ Regole:
 - Pasta, riso e cereali: se non specificato, considera il peso a crudo. Considera condimenti e olio di cottura se plausibili e indicalo.
 - Usa valori medi da tabelle nutrizionali (CREA/USDA). Non inventare marche.
 - I nomi delle voci in italiano.
+- Se il testo indica pasti diversi (es. "colazione: …", "a pranzo …", "spuntino …", "merenda …", "cena: …"), assegna a ogni voce il suo pasto nel campo "meal" con uno di: "Colazione", "Pranzo", "Spuntino", "Cena" (merenda = "Spuntino"). Se il testo non indica il pasto, usa "meal": null.
 Rispondi SOLO con JSON in questo formato:
-{"items":[{"name":string,"quantity":string,"kcal":number,"protein_g":number,"carbs_g":number,"fat_g":number}],"notes":string}
+{"items":[{"name":string,"quantity":string,"meal":string|null,"kcal":number,"protein_g":number,"carbs_g":number,"fat_g":number}],"notes":string}
 In "notes" metti in una frase le ipotesi principali fatte (porzioni, condimenti).`;
-  const user = mealType ? `Pasto: ${mealType}\n${text}` : text;
+  const user = mealType ? `Pasto selezionato (usalo solo per le voci senza un pasto indicato nel testo): ${mealType}\n${text}` : text;
   const data = await chatJson(sys, user);
   const items = (Array.isArray(data.items) ? data.items : []).map(i => ({
     name: String(i.name || i.nome || 'Alimento').slice(0, 80),
     quantity: String(i.quantity || i.quantita || '').slice(0, 40),
+    meal: mealName(i.meal || i.pasto),
     kcal: Math.round(num(i.kcal)),
     protein_g: num(i.protein_g), carbs_g: num(i.carbs_g), fat_g: num(i.fat_g),
   }));
