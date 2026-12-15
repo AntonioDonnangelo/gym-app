@@ -3,7 +3,7 @@
 const CACHE = 'palestra-v8';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/style.css',
-  'js/app.js', 'js/db.js', 'js/ai.js', 'js/chart.js', 'js/nutrition.js', 'js/training.js',
+  'js/app.js', 'js/db.js', 'js/ai.js', 'js/chart.js', 'js/nutrition.js', 'js/training.js', 'js/muscles.js', 'js/bodymap.js',
   'js/views/home.js', 'js/views/body.js', 'js/views/diary.js', 'js/views/training.js', 'js/views/settings.js',
   'icons/icon-192.png', 'icons/icon-512.png',
 ];

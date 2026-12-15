@@ -3,10 +3,12 @@ import { getAiConfig, suggestLoad, trainingFeedback, parseWorkout } from '../ai.
 import { lineChart } from '../chart.js';
 import { weightAvg } from './body.js';
 import { sumMacros } from '../nutrition.js';
+import { MUSCLES, musclesOf } from '../muscles.js';
+import { loadMapHtml, focusHtml } from '../bodymap.js';
 import {
   EXERCISES, EQUIPMENT, CARDIO, FEEL, FEEL_LABEL, exKey, kg, validSets, strengthStats, setsText,
   parseTime, fmtTime, usesPace, pace, speed, fmtPace, cardioText, historyOf, sessionLine, sessionVolume,
-  fromAi, parseWorkoutLocal, itemText,
+  fromAi, parseWorkoutLocal, itemText, norm,
 } from '../training.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -24,7 +26,7 @@ const newStrength = (name = '', equipment = '') => ({ kind: 'strength', name, eq
 const newCardio = () => ({ kind: 'cardio', name: 'Corsa', distance: 0, seconds: 0, hr: 0, note: '' });
 const emptyDraft = () => ({ date: today(), title: '', duration: 0, rpe: 0, feel: 0, sleep: 0, notes: '', items: [] });
 
-let ui = { tab: 'sessione', ex: null, metric: null, range: '90', showAll: false, flash: null };
+let ui = { tab: 'sessione', ex: null, metric: null, range: '90', showAll: false, flash: null, mPeriod: '7', mMetric: 'sets' };
 let draft = null; // sessione in compilazione (salvata anche nelle impostazioni, così non si perde chiudendo l'app)
 let saveTimer = null;
 const persistDraft = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => setSetting('workoutDraft', draft), 400); };
@@ -123,7 +125,7 @@ const DECISION = { aumenta: ['⬆️ Aumenta', 'up'], mantieni: ['➡️ Mantien
 export default {
   title: 'Allenamento',
   async render(el) {
-    const [workouts, ai] = await Promise.all([all('workouts'), getAiConfig()]);
+    const [workouts, ai, override] = await Promise.all([all('workouts'), getAiConfig(), getSetting('exerciseMuscles', {})]);
     if (!draft) draft = (await getSetting('workoutDraft')) || emptyDraft();
     if (!draft.id && !draft.items.length && draft.date < today()) draft.date = today();
 
@@ -142,7 +144,7 @@ export default {
       if (t && t !== ui.tab) { ui.tab = t; this.render(el); }
     });
     const pane = el.querySelector('#pane');
-    const ctx = { el, pane, workouts, ai, rerender: () => this.render(el) };
+    const ctx = { el, pane, workouts, ai, override: override || {}, rerender: () => this.render(el) };
     if (ui.tab === 'storico') return renderHistory(ctx);
     if (ui.tab === 'progressi') return renderProgress(ctx);
     return renderSession(ctx);
@@ -150,7 +152,7 @@ export default {
 };
 
 // ---------------- Sessione (inserimento / modifica) ----------------
-function renderSession({ pane, workouts, ai, rerender }) {
+function renderSession({ pane, workouts, ai, override, rerender }) {
   const d = draft;
   pane.innerHTML = `
     <form class="card" id="f-w" autocomplete="off" novalidate>
@@ -217,7 +219,9 @@ function renderSession({ pane, workouts, ai, rerender }) {
     <div class="ex" data-i="${i}">
       <div class="inline"><input data-f="name" list="dl-ex" value="${esc(it.name)}" placeholder="Esercizio" aria-label="Esercizio">
         <button type="button" data-act="rm" aria-label="Rimuovi esercizio">✕</button></div>
-      <input data-f="equipment" list="dl-eq" value="${esc(it.equipment)}" placeholder="Attrezzo o macchinario (es. Bilanciere, Leg press 45°)" aria-label="Attrezzo o macchinario" class="mt6">
+      <div class="inline mt6"><input data-f="equipment" list="dl-eq" value="${esc(it.equipment)}" placeholder="Attrezzo o macchinario (es. Bilanciere, Leg press 45°)" aria-label="Attrezzo o macchinario">
+        <button type="button" data-act="muscles" title="Muscoli coinvolti" aria-label="Muscoli coinvolti">💪</button></div>
+      <div class="focus-box" hidden></div>
       <div class="prev small">${prevHtml(it)}</div>
       <div class="ai-out" hidden></div>
       <div class="sets">
@@ -271,6 +275,8 @@ function renderSession({ pane, workouts, ai, rerender }) {
     if (it.kind !== 'cardio' && (f === 'name' || f === 'equipment')) {
       box.querySelector('.prev').innerHTML = prevHtml(it);
       box.querySelector('.ai-out').hidden = true;
+      const fb = box.querySelector('.focus-box');
+      if (!fb.hidden && it.name.trim()) fb.innerHTML = focusHtml(it.name, override);
     }
     if (it.kind === 'cardio' && f === 'name') { it.name = e.target.value; box.querySelector('.pace').textContent = it.distance && it.seconds ? cardioText(it) : ''; }
     if (f === 'time' && it.seconds) e.target.value = fmtTime(it.seconds);
@@ -310,6 +316,11 @@ function renderSession({ pane, workouts, ai, rerender }) {
       } finally {
         b.disabled = false; b.textContent = '✨ Aumento il carico?';
       }
+      return;
+    } else if (act === 'muscles') {
+      const fb = box.querySelector('.focus-box');
+      fb.hidden = !fb.hidden;
+      if (!fb.hidden) fb.innerHTML = it.name.trim() ? focusHtml(it.name, override) : '<p class="small muted" style="margin:0">Scrivi prima il nome dell\'esercizio.</p>';
       return;
     } else if (act === 'apply') {
       const w = num(box.querySelector('.ai-out').dataset.weight);
@@ -441,7 +452,7 @@ function recentHtml(workouts) {
 }
 
 // ---------------- Storico ----------------
-function renderHistory({ pane, workouts, ai, rerender }) {
+function renderHistory({ pane, workouts, ai, override, rerender }) {
   const list = [...workouts].reverse();
   const weekAgo = shift(today(), -6), w2 = shift(today(), -13);
   const thisW = workouts.filter(w => w.date >= weekAgo), prevW = workouts.filter(w => w.date >= w2 && w.date < weekAgo);
@@ -457,6 +468,12 @@ function renderHistory({ pane, workouts, ai, rerender }) {
       <div class="stat"><div class="v">${n1(vol(thisW) / 1000)} t</div><div class="l">volume pesi${delta(vol(thisW), vol(prevW))}</div></div>
       <div class="stat"><div class="v">${n1(km(thisW))}</div><div class="l">km cardio</div></div>
     </div></div>
+    ${workouts.length ? `<div class="card"><h2>💪 Muscoli allenati</h2>
+      <div class="row tight">
+        <div class="seg" id="mp-seg">${[['7', '7 giorni'], ['30', '30 giorni'], ['last', 'Ultima']].map(([v, l]) => `<button type="button" data-v="${v}" class="${ui.mPeriod === v ? 'active' : ''}">${l}</button>`).join('')}</div>
+        <div class="seg" id="mm-seg">${[['sets', 'Serie'], ['reps', 'Ripetizioni']].map(([v, l]) => `<button type="button" data-v="${v}" class="${ui.mMetric === v ? 'active' : ''}">${l}</button>`).join('')}</div>
+      </div>
+      <div id="mmap"></div></div>` : ''}
     ${list.length ? '' : '<div class="card"><p class="muted" style="margin:0">Nessuna sessione registrata. Inizia dalla scheda <strong>Sessione</strong>.</p></div>'}
     <div id="sessions">${list.slice(0, ui.showAll ? undefined : 20).map(w => `
       <div class="card ${flash?.date === w.date ? 'just' : ''}" data-id="${esc(w.id)}">
@@ -466,9 +483,11 @@ function renderHistory({ pane, workouts, ai, rerender }) {
           <span class="small">${esc(it.kind === 'cardio' ? cardioText(it) : setsText(it))}</span></div>`).join('')}
         ${w.notes ? `<p class="small muted">${esc(w.notes)}</p>` : ''}
         <div class="ai-out" ${w.aiFeedback ? '' : 'hidden'}>${w.aiFeedback ? feedbackHtml(w.aiFeedback) : ''}</div>
+        <div class="smap mt6" hidden></div>
         <div class="row tight mt6">
           <button type="button" data-act="fb" ${ai.apiKey ? '' : 'disabled'}>✨ ${w.aiFeedback ? 'Rifai feedback' : 'Feedback AI'}</button>
           <button type="button" data-act="repeat" title="Ripeti questo allenamento">↻ Ripeti</button>
+          <button type="button" data-act="map" title="Muscoli allenati" aria-label="Muscoli allenati">💪</button>
           <button type="button" data-act="edit" aria-label="Modifica">✏️</button>
           <button type="button" data-act="del" aria-label="Elimina">🗑️</button>
         </div>
@@ -476,13 +495,42 @@ function renderHistory({ pane, workouts, ai, rerender }) {
     ${list.length > 20 && !ui.showAll ? '<button type="button" id="more">Mostra tutte</button>' : ''}`;
 
   if (flash?.date) pane.querySelector('.card.just')?.scrollIntoView({ block: 'center' });
+  const drawMap = () => {
+    const box = pane.querySelector('#mmap');
+    if (!box) return;
+    let items, opts = { metric: ui.mMetric };
+    if (ui.mPeriod === 'last') {
+      const last = workouts.reduce((a, w) => (!a || w.date >= a.date ? w : a), null);
+      items = last?.items || [];
+    }
+    else {
+      const from = shift(today(), -(Number(ui.mPeriod) - 1));
+      items = workouts.filter(w => w.date >= from).flatMap(w => w.items || []);
+      opts = { ...opts, weekly: true, weeks: Number(ui.mPeriod) / 7 };
+    }
+    box.innerHTML = loadMapHtml(items, override, opts);
+  };
+  drawMap();
+  for (const [id, key] of [['#mp-seg', 'mPeriod'], ['#mm-seg', 'mMetric']]) {
+    pane.querySelector(id)?.addEventListener('click', e => {
+      const v = e.target.closest('[data-v]')?.dataset.v;
+      if (!v) return;
+      ui[key] = v;
+      e.currentTarget.querySelectorAll('button').forEach(x => x.classList.toggle('active', x.dataset.v === v));
+      drawMap();
+    });
+  }
   pane.querySelector('#more')?.addEventListener('click', () => { ui.showAll = true; rerender(); });
   pane.querySelector('#sessions').addEventListener('click', async e => {
     const b = e.target.closest('[data-act]');
     const card = b?.closest('[data-id]');
     const w = card && workouts.find(x => x.id === card.dataset.id);
     if (!w) return;
-    if (b.dataset.act === 'repeat') {
+    if (b.dataset.act === 'map') {
+      const m = card.querySelector('.smap');
+      m.hidden = !m.hidden;
+      if (!m.hidden) m.innerHTML = loadMapHtml(w.items || [], override, { metric: ui.mMetric });
+    } else if (b.dataset.act === 'repeat') {
       await repeatInto(w);
       rerender();
     } else if (b.dataset.act === 'edit') {
@@ -516,7 +564,7 @@ function renderHistory({ pane, workouts, ai, rerender }) {
 }
 
 // ---------------- Progressi ----------------
-async function renderProgress({ pane, workouts, ai }) {
+async function renderProgress({ pane, workouts, ai, override }) {
   // esercizi e attività, dal più recente
   const opts = new Map();
   for (const w of [...workouts].reverse()) for (const it of w.items || []) {
@@ -549,7 +597,9 @@ async function renderProgress({ pane, workouts, ai }) {
         </div>
         <div id="stats" class="grid3 mt6"></div>
         <div id="chart" class="mt6"></div>
-        <ul class="hist mt6" id="ex-hist"></ul>`
+        <ul class="hist mt6" id="ex-hist"></ul>
+        ${isCardio ? '' : `<h3>💪 Muscoli coinvolti</h3><div id="focus"></div>
+        <details id="m-edit"><summary>Correggi i muscoli</summary><div id="m-pick"></div></details>`}`
       : '<p class="muted small" style="margin:0">Registra qualche sessione per vedere i progressi.</p>'}
     </div>`;
 
@@ -570,7 +620,7 @@ async function renderProgress({ pane, workouts, ai }) {
   });
   if (!sel) return;
 
-  const redraw = () => renderProgress({ pane, workouts, ai });
+  const redraw = () => renderProgress({ pane, workouts, ai, override });
   $('#ex-sel').addEventListener('change', e => { ui.ex = e.target.value; redraw(); });
   $('#m-seg').addEventListener('click', e => { const m = e.target.closest('[data-m]')?.dataset.m; if (m) { ui.metric = m; redraw(); } });
   $('#r-seg').addEventListener('click', e => { const r = e.target.closest('[data-r]')?.dataset.r; if (r) { ui.range = r; redraw(); } });
@@ -607,10 +657,54 @@ async function renderProgress({ pane, workouts, ai }) {
       <div class="stat"><div class="v">${top ? kg(top) : '—'}</div><div class="l">carico max (kg)</div></div>
       <div class="stat"><div class="v">${hist.length}</div><div class="l">sessioni</div></div>`;
   }
+  if (!isCardio) drawFocus(pane, sel.it.name, override);
   $('#ex-hist').innerHTML = hist.slice(0, 12).map(h => `<li><div class="h-main">
       <div>${esc(isCardio ? cardioText(h.item) : setsText(h.item))}</div>
       <div class="small muted">${esc(fmtDay(h.date))}${h.w.title ? ` · ${esc(h.w.title)}` : ''}${!isCardio && strengthStats(h.item).e1rm ? ` · 1RM stim. ${kg(strengthStats(h.item).e1rm)} kg` : ''}${h.item.note ? ` · ${esc(h.item.note)}` : ''}</div>
     </div></li>`).join('');
+}
+
+// Focus muscoli di un esercizio + scelta manuale (salvata per nome esercizio)
+function drawFocus(pane, name, override) {
+  const key = norm(name);
+  const draw = () => {
+    pane.querySelector('#focus').innerHTML = focusHtml(name, override);
+    const m = musclesOf(name, override) || { primary: [], secondary: [] };
+    pane.querySelector('#m-pick').innerHTML = `
+      <p class="small muted">Vale per "${esc(name)}" in tutta l'app (mappe e riepiloghi).</p>
+      <div class="mpick"><span></span><span class="h">Primario</span><span class="h">Secondario</span>
+        ${MUSCLES.map(([id, label]) => `<label><span>${label}</span>
+          <input type="checkbox" data-p="${id}" ${m.primary.includes(id) ? 'checked' : ''} aria-label="${label} primario">
+          <input type="checkbox" data-s="${id}" ${m.secondary.includes(id) && !m.primary.includes(id) ? 'checked' : ''} aria-label="${label} secondario"></label>`).join('')}
+      </div>
+      <div class="row"><button type="button" class="primary" id="mp-save">Salva muscoli</button>
+        ${override[key] ? '<button type="button" id="mp-auto">Torna automatico</button>' : ''}</div>
+      <div class="msg" id="mp-msg"></div>`;
+  };
+  draw();
+  const box = pane.querySelector('#m-pick');
+  box.addEventListener('change', e => {
+    // un muscolo è primario oppure secondario, non entrambi
+    const t = e.target;
+    if (!t.checked) return;
+    const other = t.dataset.p ? box.querySelector(`[data-s="${t.dataset.p}"]`) : box.querySelector(`[data-p="${t.dataset.s}"]`);
+    if (other) other.checked = false;
+  });
+  box.addEventListener('click', async e => {
+    if (e.target.id === 'mp-save') {
+      const primary = [...box.querySelectorAll('[data-p]:checked')].map(x => x.dataset.p);
+      const secondary = [...box.querySelectorAll('[data-s]:checked')].map(x => x.dataset.s);
+      if (!primary.length) {
+        const m = box.querySelector('#mp-msg'); m.textContent = 'Scegli almeno un muscolo primario'; m.className = 'msg err';
+        return;
+      }
+      override[key] = { primary, secondary };
+    } else if (e.target.id === 'mp-auto') delete override[key];
+    else return;
+    await setSetting('exerciseMuscles', override);
+    draw();
+    const m = box.querySelector('#mp-msg'); m.textContent = 'Salvato ✓'; m.className = 'msg ok';
+  });
 }
 
 // Riepilogo per la Home
