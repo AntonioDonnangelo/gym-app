@@ -232,3 +232,25 @@ Rispondi SOLO con JSON:
   const data = await chatJson(sys, `${ex ? `Esercizi già usati (nome | attrezzo):\n${ex}\n\n` : ''}Allenamento:\n${text}`);
   return Array.isArray(data.items) ? data.items : [];
 }
+
+// --- Analisi dell'alimentazione (domande libere sul diario) ---
+// context: dati del diario in testo; history: [{role:'user'|'assistant', content}] della conversazione in corso.
+// Risposta in testo semplice con un markdown minimo (elenchi "- " e **grassetto**).
+export async function nutritionChat(context, history) {
+  const sys = `Sei un nutrizionista sportivo esperto di cucina italiana e di ricomposizione corporea (perdere grasso mantenendo o aumentando la massa muscolare, in leggero deficit calorico con proteine alte).
+Rispondi alle domande dell'utente sul suo diario alimentare usando SOLO i dati qui sotto. Dai del tu, in italiano, concreto e sintetico (massimo 150 parole salvo richiesta diversa).
+Regole:
+- Ragiona su quanto manca agli obiettivi del giorno in base all'ora attuale e ai pasti ancora da fare; per la settimana guarda medie, costanza, giorni sopra o sotto e distribuzione delle proteine.
+- Se chiede cosa mangiare, proponi 1-2 opzioni con alimenti comuni in Italia, quantità in grammi e kcal/proteine stimate, che chiudano il gap senza sforare.
+- Considera l'allenamento del giorno se c'è (più carboidrati attorno all'allenamento).
+- I valori del diario sono stime: non essere pignolo su differenze piccole (±5%).
+- Se mancano dati (pasti non registrati, obiettivi non impostati) dillo in una frase.
+- Formato: frasi brevi, elenchi con "- ", grassetto con **testo**. Niente tabelle né titoli.
+
+DATI DELL'UTENTE
+${context}`;
+  const out = await chat([{ role: 'system', content: sys }, ...history.slice(-10)]);
+  const text = String(out || '').trim();
+  if (!text) throw new Error('Risposta AI vuota, riprova');
+  return text.slice(0, 4000);
+}

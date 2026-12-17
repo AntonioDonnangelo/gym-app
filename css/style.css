@@ -169,3 +169,12 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
 .mpick input { width: 20px; height: 20px; margin: 0 auto; }
 .mpick .h { color: var(--muted); font-size: .75rem; text-align: center; }
 .focus-box { margin-top: 8px; padding: 10px; background: var(--bg); border-radius: 10px; }
+/* Analisi AI del diario */
+.chat { display: flex; flex-direction: column; gap: 8px; }
+.chat:empty { display: none; }
+.chat .ai-out { margin-top: 0; }
+.chat .ai-out p { margin: 0 0 6px; } .chat .ai-out p:last-child { margin-bottom: 0; }
+.bubble.me { align-self: flex-end; max-width: 85%; background: var(--line); padding: 8px 12px; border-radius: 12px 12px 2px 12px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.chips button { font-size: .82rem; padding: 6px 10px; border-radius: 999px; }
+#b-ask { flex: none; min-width: 48px; }
