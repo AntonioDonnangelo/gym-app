@@ -1,6 +1,8 @@
-import { all, put, remove, getSetting, today } from '../db.js';
-import { estimateMeal, getAiConfig } from '../ai.js';
+import { all, put, remove, getSetting, setSetting, today } from '../db.js';
+import { estimateMeal, getAiConfig, nutritionChat } from '../ai.js';
 import { MACROS, sumMacros } from '../nutrition.js';
+import { weightAvg } from './body.js';
+import { itemText } from '../training.js';
 
 // Pasti (store meals): {id, date, type, text, items:[{name, quantity, kcal, protein_g, carbs_g, fat_g}],
 //                       kcal, protein_g, carbs_g, fat_g, notes, createdAt}
@@ -22,6 +24,76 @@ const guessType = () => {
 const parseNum = v => { const n = parseFloat(String(v).replace(',', '.')); return Number.isFinite(n) && n >= 0 ? n : 0; };
 
 let day = null; // giorno visualizzato (resta tra un render e l'altro)
+
+// --- Analisi AI del diario ---
+const NEXT = { Colazione: 'la colazione', Pranzo: 'pranzo', Spuntino: 'lo spuntino', Cena: 'cena' };
+const questions = () => [
+  'Come ho mangiato oggi finora?',
+  `Cosa mi consigli per ${NEXT[guessType()]}?`,
+  'Com\'è andata questa settimana?',
+];
+const r1 = v => Math.round((v || 0) * 10) / 10;
+const macroLine = t => `${Math.round(t.kcal)} kcal, P ${r1(t.protein_g)} g, C ${r1(t.carbs_g)} g, G ${r1(t.fat_g)} g`;
+
+// Dati per l'AI: profilo e obiettivi, oggi pasto per pasto, ultimi 7 giorni, allenamenti e peso.
+async function diaryContext(meals, profile, viewed) {
+  const [workouts, body] = await Promise.all([all('workouts'), all('bodyEntries')]);
+  const now = new Date();
+  const L = [`ORA ATTUALE: ${now.toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long' })}, ore ${now.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' })}`];
+  const p = [];
+  if (profile.sex) p.push(profile.sex === 'F' ? 'donna' : 'uomo');
+  if (profile.birthYear) p.push(`${now.getFullYear() - profile.birthYear} anni`);
+  if (profile.height) p.push(`${profile.height} cm`);
+  const w7 = weightAvg(body, 7, 0), w28 = weightAvg(body, 7, 21);
+  if (w7) p.push(`peso medio 7 gg ${r1(w7)} kg${w28 ? ` (3 settimane prima ${r1(w28)} kg)` : ''}`);
+  const bf = body.filter(b => b.bodyFat).at(-1);
+  if (bf) p.push(`grasso ${r1(bf.bodyFat)}%`);
+  L.push(`PROFILO: ${p.join(', ') || 'non compilato'}. Obiettivo: ricomposizione corporea.`);
+  const tg = MACROS.filter(m => profile[m.target]).map(m => `${m.label.toLowerCase()} ${profile[m.target]} ${m.unit}`);
+  L.push(`OBIETTIVI GIORNALIERI: ${tg.join(', ') || 'non impostati'}`);
+
+  const dayBlock = d => {
+    const ms = meals.filter(m => m.date === d).sort((a, b) => TYPES.indexOf(a.type) - TYPES.indexOf(b.type));
+    if (!ms.length) return '  nessun pasto registrato';
+    return TYPES.filter(t => ms.some(m => m.type === t)).map(t => {
+      const list = ms.filter(m => m.type === t), items = list.flatMap(m => m.items || []);
+      return `  ${t} (${macroLine(sumMacros(list))}): ${items.map(i => [i.quantity, i.name].filter(Boolean).join(' ')).join(', ')}`;
+    }).join('\n') + `\n  TOTALE: ${macroLine(sumMacros(ms))}`;
+  };
+  L.push(`\nOGGI (${today()}), pasti registrati finora:\n${dayBlock(today())}`);
+  if (viewed && viewed !== today()) L.push(`\nGIORNO APERTO NEL DIARIO (${viewed}):\n${dayBlock(viewed)}`);
+
+  const days = Array.from({ length: 7 }, (_, i) => shift(today(), -i - 1)).reverse();
+  L.push('\nULTIMI 7 GIORNI (escluso oggi):');
+  for (const d of days) {
+    const ms = meals.filter(m => m.date === d);
+    const wd = new Date(d + 'T12:00:00').toLocaleDateString('it-IT', { weekday: 'short' });
+    L.push(ms.length ? `${d} ${wd}: ${macroLine(sumMacros(ms))}\n${dayBlock(d).split('\n').slice(0, -1).join('\n')}` : `${d} ${wd}: non registrato`);
+  }
+
+  const wk = workouts.filter(w => w.date >= shift(today(), -7)).sort((a, b) => a.date.localeCompare(b.date));
+  L.push(`\nALLENAMENTI ULTIMI 7 GIORNI: ${wk.length ? '' : 'nessuno registrato'}`);
+  for (const w of wk) {
+    const items = (w.items || []).map(it => it.name).filter(Boolean);
+    L.push(`${w.date}${w.date === today() ? ' (OGGI)' : ''}: ${[w.title, w.duration && `${w.duration} min`].filter(Boolean).join(', ')}${items.length ? ` - ${items.slice(0, 8).join(', ')}` : ''}`);
+  }
+  return L.join('\n').slice(0, 12000);
+}
+
+// Markdown minimo della risposta: paragrafi, elenchi "- " e **grassetto**
+function mdLite(text) {
+  const inline = s => esc(s).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  const out = []; let list = null;
+  for (const raw of String(text).split('\n')) {
+    const line = raw.trim().replace(/^#+\s*/, '');
+    const li = line.match(/^(?:[-*•]|\d+[.)])\s+(.*)/);
+    if (li) { (list ||= []).push(`<li>${inline(li[1])}</li>`); continue; }
+    if (list) { out.push(`<ul>${list.join('')}</ul>`); list = null; }
+    if (line) out.push(`<p>${inline(line)}</p>`);
+  }
+  if (list) out.push(`<ul>${list.join('')}</ul>`);
+  return out.join('');
+}
 
 export default {
   title: 'Diario',
@@ -82,7 +154,20 @@ export default {
       </form>
 
       <div id="meals"></div>
-      <div class="card" id="c-week"></div>`;
+      <div class="card" id="c-week"></div>
+
+      <form class="card" id="c-ask" autocomplete="off" novalidate>
+        <h2>✨ Analisi dell'alimentazione</h2>
+        <p class="small muted" style="margin-top:0">Chiedi all'AI come stai mangiando: usa i pasti registrati, i tuoi obiettivi e gli allenamenti.</p>
+        <div id="chat" class="chat"></div>
+        <div class="chips" id="chips">${questions().map(q => `<button type="button" data-q="${esc(q)}">${esc(q)}</button>`).join('')}</div>
+        <div class="inline mt6">
+          <input name="q" maxlength="500" placeholder="Fai una domanda, es. cosa mi consigli per cena?" aria-label="Domanda">
+          <button class="primary" id="b-ask" aria-label="Invia">➤</button>
+        </div>
+        <div class="row tight mt6" id="chat-act" hidden><button type="button" id="b-new" class="small">Nuova conversazione</button></div>
+        ${ai.apiKey ? '' : '<p class="small muted">Serve una chiave AI gratuita nelle <a href="#/impostazioni">Impostazioni</a>.</p>'}
+      </form>`;
 
     const $ = s => el.querySelector(s);
     const form = $('#f-meal');
@@ -288,6 +373,47 @@ export default {
       <p class="small muted" style="margin-bottom:0">Media sui ${logged.length} giorni registrati. Per la ricomposizione conta la costanza settimanale più del singolo giorno.</p>`
       : '<p class="muted small" style="margin:0">Registra qualche giorno per vedere le medie settimanali.</p>'}`;
     $('#c-week').addEventListener('click', e => { const d = e.target.closest('[data-d]')?.dataset.d; if (d) go(d); });
+
+    // --- Analisi AI ---
+    const saved = await getSetting('nutritionChat');
+    let convo = saved?.date === today() ? saved.msgs || [] : []; // la conversazione dura un giorno
+    const ask = $('#c-ask');
+    const drawChat = (pending = '', error = '') => {
+      $('#chat').innerHTML = convo.map(m => m.role === 'user'
+        ? `<div class="bubble me">${esc(m.content)}</div>`
+        : `<div class="ai-out fb bubble">${mdLite(m.content)}</div>`).join('')
+        + (pending ? `<div class="ai-out small muted bubble">${esc(pending)}</div>` : '')
+        + (error ? `<div class="ai-out small err bubble">${esc(error)}</div>` : '');
+      $('#chat-act').hidden = !convo.length;
+    };
+    const send = async q => {
+      q = String(q || '').trim();
+      if (!q || ask.dataset.busy) return;
+      if (!ai.apiKey) return drawChat('', 'Inserisci una chiave AI gratuita nelle Impostazioni');
+      ask.dataset.busy = '1';
+      ask.querySelectorAll('button').forEach(b => { b.disabled = true; });
+      convo.push({ role: 'user', content: q });
+      ask.q.value = '';
+      drawChat('Sto guardando il tuo diario…');
+      try {
+        const answer = await nutritionChat(await diaryContext(meals, profile, day), convo);
+        convo.push({ role: 'assistant', content: answer });
+        await setSetting('nutritionChat', { date: today(), msgs: convo.slice(-20) });
+        drawChat();
+      } catch (err) {
+        convo.pop();
+        ask.q.value = q;
+        drawChat('', err.message.includes('Failed to fetch') ? 'Connessione al provider AI non riuscita (sei offline?)' : err.message);
+      } finally {
+        delete ask.dataset.busy;
+        ask.querySelectorAll('button').forEach(b => { b.disabled = false; });
+        $('#chat').lastElementChild?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    };
+    ask.addEventListener('submit', e => { e.preventDefault(); send(ask.q.value); });
+    $('#chips').addEventListener('click', e => { const q = e.target.closest('[data-q]')?.dataset.q; if (q) send(q); });
+    $('#b-new').addEventListener('click', async () => { convo = []; await setSetting('nutritionChat', null); drawChat(); });
+    drawChat();
 
     resetForm();
   },
