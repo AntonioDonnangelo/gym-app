@@ -1,14 +1,14 @@
 import { all, put, remove, getSetting, setSetting, today } from '../db.js';
-import { getAiConfig, suggestLoad, trainingFeedback, parseWorkout } from '../ai.js';
+import { getAiConfig, suggestLoad, trainingFeedback, parseWorkout, suggestWorkout } from '../ai.js';
 import { lineChart } from '../chart.js';
 import { weightAvg } from './body.js';
 import { sumMacros } from '../nutrition.js';
-import { MUSCLES, musclesOf } from '../muscles.js';
+import { MUSCLES, MUSCLE_LABEL, musclesOf, muscleLoad } from '../muscles.js';
 import { loadMapHtml, focusHtml } from '../bodymap.js';
 import {
   EXERCISES, EQUIPMENT, CARDIO, FEEL, FEEL_LABEL, exKey, kg, validSets, strengthStats, setsText,
   parseTime, fmtTime, usesPace, pace, speed, fmtPace, cardioText, historyOf, sessionLine, sessionVolume,
-  fromAi, parseWorkoutLocal, itemText, norm,
+  fromAi, parseWorkoutLocal, itemText, norm, matchKnown,
 } from '../training.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -26,7 +26,7 @@ const newStrength = (name = '', equipment = '') => ({ kind: 'strength', name, eq
 const newCardio = () => ({ kind: 'cardio', name: 'Corsa', distance: 0, seconds: 0, hr: 0, note: '' });
 const emptyDraft = () => ({ date: today(), title: '', duration: 0, rpe: 0, feel: 0, sleep: 0, notes: '', items: [] });
 
-let ui = { tab: 'sessione', ex: null, metric: null, range: '90', showAll: false, flash: null, mPeriod: '7', mMetric: 'sets' };
+let ui = { tab: 'sessione', ex: null, metric: null, range: '90', showAll: false, flash: null, mPeriod: '7', mMetric: 'sets', sFocus: 'auto', sDur: '60' };
 let draft = null; // sessione in compilazione (salvata anche nelle impostazioni, così non si perde chiudendo l'app)
 let saveTimer = null;
 const persistDraft = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => setSetting('workoutDraft', draft), 400); };
@@ -130,7 +130,7 @@ export default {
     if (!draft.id && !draft.items.length && draft.date < today()) draft.date = today();
 
     el.innerHTML = `
-      <div class="seg tabs" id="tabs">${[['sessione', 'Sessione'], ['storico', 'Storico'], ['progressi', 'Progressi']]
+      <div class="seg tabs" id="tabs">${[['sessione', 'Sessione'], ['storico', 'Storico'], ['progressi', 'Progressi'], ['ai', '✨ AI']]
         .map(([k, l]) => `<button type="button" data-tab="${k}" class="${ui.tab === k ? 'active' : ''}">${l}</button>`).join('')}</div>
       <div id="pane"></div>
       <datalist id="dl-ex">${[...new Set([...workouts.flatMap(w => (w.items || []).filter(i => i.kind !== 'cardio').map(i => i.name)), ...EXERCISES])]
@@ -147,6 +147,7 @@ export default {
     const ctx = { el, pane, workouts, ai, override: override || {}, rerender: () => this.render(el) };
     if (ui.tab === 'storico') return renderHistory(ctx);
     if (ui.tab === 'progressi') return renderProgress(ctx);
+    if (ui.tab === 'ai') return renderAi(ctx);
     return renderSession(ctx);
   },
 };
@@ -563,6 +564,172 @@ function renderHistory({ pane, workouts, ai, override, rerender }) {
   });
 }
 
+// ---------------- AI: allenamento suggerito + coach ----------------
+const FOCUS = [['auto', 'Decidi tu'], ['Push (petto, spalle, tricipiti)', 'Push'], ['Pull (schiena, bicipiti)', 'Pull'],
+  ['Gambe', 'Gambe'], ['Upper body', 'Upper'], ['Full body', 'Full body'], ['Petto', 'Petto'], ['Schiena', 'Schiena'],
+  ['Spalle', 'Spalle'], ['Braccia', 'Braccia']];
+const DURATIONS = ['45', '60', '75', '90'];
+
+// Esercizi già usati (nome + attrezzo), dal più recente
+function knownExercises(workouts) {
+  const known = [];
+  for (const w of [...workouts].reverse()) for (const it of w.items || []) {
+    if (it.kind !== 'cardio' && !known.some(k => exKey({ ...k, kind: 'strength' }) === exKey(it))) known.push({ name: it.name, equipment: it.equipment || '' });
+  }
+  return known;
+}
+
+// Dati per il suggerimento: muscoli (ultima volta e serie della settimana) + storico per esercizio + contesto del coach
+async function suggestContext(workouts, override) {
+  const t = today();
+  const days = d => Math.round((new Date(t + 'T12:00:00') - new Date(d + 'T12:00:00')) / 864e5);
+  const lines = [`OGGI: ${new Date(t + 'T12:00:00').toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long' })}`];
+  const last = workouts.filter(w => w.date <= t).at(-1);
+  if (last) lines.push(`Ultimo allenamento: ${['oggi', 'ieri'][days(last.date)] || `${days(last.date)} giorni fa`}`);
+  const from7 = shift(t, -6);
+  const sessions7 = workouts.filter(w => w.date >= from7).length;
+  lines.push(`Sessioni negli ultimi 7 giorni: ${sessions7}`);
+
+  // ultima volta per muscolo (come primario) e serie negli ultimi 7 giorni
+  const { load } = muscleLoad(workouts.filter(w => w.date >= from7).flatMap(w => w.items || []), override, 'sets');
+  const lastHit = {};
+  for (const w of workouts) for (const it of w.items || []) {
+    if (it.kind === 'cardio' || !validSets(it).length) continue;
+    for (const id of musclesOf(it.name, override)?.primary || []) if (!lastHit[id] || w.date > lastHit[id]) lastHit[id] = w.date;
+  }
+  lines.push('\nMUSCOLI (ultima volta allenati come primari · serie negli ultimi 7 giorni, secondari contano 0,5):');
+  for (const [id, label] of MUSCLES) {
+    lines.push(`- ${label}: ${lastHit[id] ? `${days(lastHit[id])} gg fa` : 'mai registrato'} · ${n1(load[id])} serie`);
+  }
+
+  // storico degli esercizi usati nelle ultime 8 settimane
+  const from56 = shift(t, -56);
+  const ex = knownExercises(workouts.filter(w => w.date >= from56)).slice(0, 30);
+  if (ex.length) {
+    lines.push('\nESERCIZI DELL\'UTENTE (nome | attrezzo: ultime volte, dalla più recente):');
+    for (const k of ex) {
+      const h = historyOf(workouts, exKey({ ...k, kind: 'strength' })).slice(0, 3);
+      lines.push(`- ${k.name} | ${k.equipment || '-'}: ${h.map(x => `${x.date} ${setsText(x.item)}${x.item.note ? ` [${x.item.note}]` : ''}`).join(' ; ')}`);
+    }
+  }
+  return `${lines.join('\n')}\n\n${await coachContext(workouts)}`.slice(0, 16000);
+}
+
+// Converte la proposta in elementi della sessione (serie già impostate con carico e ripetizioni minime del range)
+function planToItems(plan, known) {
+  return plan.items.map(x => {
+    const m = matchKnown(x.name, x.equipment, known);
+    const reps = parseInt(String(x.reps).match(/\d+/)?.[0] || '0', 10);
+    const note = [x.reps && `obiettivo ${x.reps} rip.`, x.rpe && `RPE ${n1(x.rpe)}`, x.rest && `rec. ${x.rest}`, x.note].filter(Boolean).join(' · ');
+    return {
+      kind: 'strength', name: m.name, equipment: m.equipment, note: note.slice(0, 200),
+      sets: Array.from({ length: Math.max(1, x.sets || 3) }, () => ({ reps, weight: x.weight || 0, rpe: 0 })),
+    };
+  });
+}
+
+const planHtml = (plan, workouts, known) => `
+  <h3 style="margin-top:0">${esc(plan.title)}</h3>
+  ${plan.reason ? `<p class="small" style="margin-top:0">${esc(plan.reason)}</p>` : ''}
+  ${plan.items.map(x => {
+    const m = matchKnown(x.name, x.equipment, known);
+    const prev = historyOf(workouts, exKey({ ...m, kind: 'strength' }))[0];
+    return `<div class="meal-item" style="display:block">
+      <div><strong>${esc(m.name)}</strong>${m.equipment ? ` <span class="muted small">${esc(m.equipment)}</span>` : ''}</div>
+      <div><strong>${x.sets || '?'} × ${esc(x.reps || '?')}</strong>${x.weight ? ` · <strong>${kg(x.weight)} kg</strong>` : ''}${x.rpe ? ` · RPE ${n1(x.rpe)}` : ''}${x.rest ? ` · rec. ${esc(x.rest)}` : ''}</div>
+      ${x.note ? `<div class="small muted">${esc(x.note)}</div>` : ''}
+      <div class="small muted">${prev ? `Ultima volta (${esc(fmtDay(prev.date))}): ${esc(setsText(prev.item))}` : 'Nuovo esercizio'}</div>
+    </div>`;
+  }).join('')}
+  ${plan.notes ? `<p class="small mt6">💡 ${esc(plan.notes)}</p>` : ''}`;
+
+async function renderAi({ pane, workouts, ai, override, rerender }) {
+  const [saved, sug] = await Promise.all([getSetting('trainingFeedback'), getSetting('workoutSuggestion')]);
+  const known = knownExercises(workouts);
+  pane.innerHTML = `
+    <div class="card">
+      <h2>✨ Suggerisci allenamento</h2>
+      <p class="small muted" style="margin-top:0">Propone esercizi, serie, ripetizioni e carichi per oggi in base a quello che hai fatto (muscoli già allenati, ultime prestazioni, recupero).</p>
+      <label>Cosa vuoi allenare?</label>
+      <div class="chips" id="s-focus" style="margin-top:4px">${FOCUS.map(([v, l]) => `<button type="button" data-v="${esc(v)}" class="${ui.sFocus === v ? 'primary' : ''}">${l}</button>`).join('')}</div>
+      <label class="mt6">Tempo a disposizione</label>
+      <div class="seg" id="s-dur">${DURATIONS.map(v => `<button type="button" data-v="${v}" class="${ui.sDur === v ? 'active' : ''}">${v} min</button>`).join('')}</div>
+      <label class="mt6">Note (opz.)</label>
+      <input id="s-note" maxlength="200" placeholder="es. palestra affollata, niente panca; spalla un po' dolorante">
+      <button type="button" class="primary mt6" id="s-go" ${ai.apiKey ? '' : 'disabled'}>✨ Suggerisci allenamento</button>
+      ${ai.apiKey ? '' : '<p class="small muted">Serve una chiave AI gratuita nelle <a href="#/impostazioni">Impostazioni</a>.</p>'}
+      <div class="ai-out" id="s-out" ${sug ? '' : 'hidden'}>${sug ? `<p class="small muted" style="margin-top:0">Proposta di ${esc(fmtDay(sug.at).toLowerCase())}</p>${planHtml(sug.plan, workouts, known)}` : ''}</div>
+      <div class="row" id="s-act" ${sug ? '' : 'hidden'}><button type="button" class="primary" id="s-use">Inizia questa sessione</button></div>
+      <div class="msg" id="s-msg"></div>
+    </div>
+    <div class="card">
+      <h2>✨ Coach AI</h2>
+      <p class="small muted" style="margin-top:0">Analizza le ultime 4 settimane di allenamento insieme a peso, misure e alimentazione.</p>
+      <div class="ai-out" id="fb-out" ${saved ? '' : 'hidden'}>${saved ? `<p class="small muted">Ultima analisi: ${esc(fmtDay(saved.at).toLowerCase())}</p>${feedbackHtml(saved)}` : ''}</div>
+      <button type="button" class="primary mt6" id="fb-go" ${ai.apiKey && workouts.length ? '' : 'disabled'}>${saved ? 'Aggiorna analisi' : 'Analizza il mio allenamento'}</button>
+    </div>`;
+
+  const $ = s => pane.querySelector(s);
+  let plan = sug?.plan || null;
+  $('#s-focus').addEventListener('click', e => {
+    const v = e.target.closest('[data-v]')?.dataset.v;
+    if (!v) return;
+    ui.sFocus = v;
+    $('#s-focus').querySelectorAll('button').forEach(b => b.classList.toggle('primary', b.dataset.v === v));
+  });
+  $('#s-dur').addEventListener('click', e => {
+    const v = e.target.closest('[data-v]')?.dataset.v;
+    if (!v) return;
+    ui.sDur = v;
+    $('#s-dur').querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.v === v));
+  });
+  $('#s-go').addEventListener('click', async () => {
+    const b = $('#s-go'), out = $('#s-out');
+    b.disabled = true; b.textContent = 'Ci penso…';
+    $('#s-act').hidden = true; $('#s-msg').textContent = '';
+    out.hidden = false; out.className = 'ai-out small muted'; out.textContent = 'Guardo i tuoi ultimi allenamenti…';
+    const note = $('#s-note').value.trim();
+    const request = [ui.sFocus === 'auto' ? 'scegli tu cosa allenare in base al recupero dei muscoli' : `allenare ${ui.sFocus}`,
+      `durata circa ${ui.sDur} minuti`, note && `note: ${note}`].filter(Boolean).join('; ');
+    try {
+      plan = await suggestWorkout(await suggestContext(workouts, override), request);
+      await setSetting('workoutSuggestion', { at: today(), request, plan });
+      out.className = 'ai-out'; out.innerHTML = planHtml(plan, workouts, known);
+      $('#s-act').hidden = false;
+    } catch (err) {
+      out.className = 'ai-out small err'; out.textContent = aiErr(err);
+    } finally {
+      b.disabled = !ai.apiKey; b.textContent = '✨ Suggerisci allenamento';
+    }
+  });
+  $('#s-use').addEventListener('click', async () => {
+    if (!plan) return;
+    if (draft.id || draft.items.some(it => (it.kind === 'cardio' ? it.distance || it.seconds : validSets(it).length))) {
+      if (!confirm('Sostituire la sessione in corso con quella suggerita?')) return;
+    }
+    draft = { ...emptyDraft(), title: plan.title, items: planToItems(plan, known) };
+    await setSetting('workoutDraft', draft);
+    ui.tab = 'sessione';
+    ui.flash = { text: 'Sessione suggerita caricata: serie impostate con il carico consigliato e le ripetizioni minime del range. Aggiorna con quello che fai davvero, poi salva.' };
+    rerender();
+  });
+
+  $('#fb-go')?.addEventListener('click', async () => {
+    const b = $('#fb-go'), out = $('#fb-out');
+    b.disabled = true; b.textContent = 'Analizzo…';
+    out.hidden = false; out.className = 'ai-out small muted'; out.textContent = 'Il coach sta guardando i tuoi dati…';
+    try {
+      const f = { ...(await trainingFeedback(await coachContext(workouts))), at: today() };
+      await setSetting('trainingFeedback', f);
+      out.className = 'ai-out'; out.innerHTML = `<p class="small muted">Ultima analisi: oggi</p>${feedbackHtml(f)}`;
+    } catch (err) {
+      out.className = 'ai-out small err'; out.textContent = aiErr(err);
+    } finally {
+      b.disabled = false; b.textContent = 'Aggiorna analisi';
+    }
+  });
+}
+
 // ---------------- Progressi ----------------
 async function renderProgress({ pane, workouts, ai, override }) {
   // esercizi e attività, dal più recente
@@ -577,16 +744,7 @@ async function renderProgress({ pane, workouts, ai, override }) {
   const metrics = isCardio ? CARDIO_METRICS.filter(m => m.key !== (usesPace(sel.it.name) ? 'speed' : 'pace')) : STRENGTH_METRICS;
   if (!metrics.some(m => m.key === ui.metric)) ui.metric = metrics[0].key;
   const metric = metrics.find(m => m.key === ui.metric);
-  const saved = await getSetting('trainingFeedback');
-
   pane.innerHTML = `
-    <div class="card">
-      <h2>✨ Coach AI</h2>
-      <p class="small muted" style="margin-top:0">Analizza le ultime 4 settimane di allenamento insieme a peso, misure e alimentazione.</p>
-      <div class="ai-out" id="fb-out" ${saved ? '' : 'hidden'}>${saved ? `<p class="small muted">Ultima analisi: ${esc(fmtDay(saved.at).toLowerCase())}</p>${feedbackHtml(saved)}` : ''}</div>
-      <button type="button" class="primary mt6" id="fb-go" ${ai.apiKey && workouts.length ? '' : 'disabled'}>${saved ? 'Aggiorna analisi' : 'Analizza il mio allenamento'}</button>
-      ${ai.apiKey ? '' : '<p class="small muted">Serve una chiave AI gratuita nelle <a href="#/impostazioni">Impostazioni</a>.</p>'}
-    </div>
     <div class="card">
       <h2>Andamento per esercizio</h2>
       ${sel ? `
@@ -604,20 +762,6 @@ async function renderProgress({ pane, workouts, ai, override }) {
     </div>`;
 
   const $ = s => pane.querySelector(s);
-  $('#fb-go')?.addEventListener('click', async () => {
-    const b = $('#fb-go'), out = $('#fb-out');
-    b.disabled = true; b.textContent = 'Analizzo…';
-    out.hidden = false; out.className = 'ai-out small muted'; out.textContent = 'Il coach sta guardando i tuoi dati…';
-    try {
-      const f = { ...(await trainingFeedback(await coachContext(workouts))), at: today() };
-      await setSetting('trainingFeedback', f);
-      out.className = 'ai-out'; out.innerHTML = `<p class="small muted">Ultima analisi: oggi</p>${feedbackHtml(f)}`;
-    } catch (err) {
-      out.className = 'ai-out small err'; out.textContent = aiErr(err);
-    } finally {
-      b.disabled = false; b.textContent = 'Aggiorna analisi';
-    }
-  });
   if (!sel) return;
 
   const redraw = () => renderProgress({ pane, workouts, ai, override });
