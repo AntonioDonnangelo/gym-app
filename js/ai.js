@@ -254,3 +254,40 @@ ${context}`;
   if (!text) throw new Error('Risposta AI vuota, riprova');
   return text.slice(0, 4000);
 }
+
+// --- Suggerimento allenamento ---
+// context: dati dell'utente in testo (storico, muscoli, corpo, alimentazione); request: cosa vuole fare oggi.
+// Risposta: {title, reason, items:[{name, equipment, sets, reps, weight, rpe, rest, note}], notes}
+export async function suggestWorkout(context, request) {
+  const sys = `${COACH}
+Devi proporre l'allenamento di OGGI, con esercizi, serie, ripetizioni e carico per ognuno, basandoti su quello che l'utente ha fatto.
+Regole:
+- Scegli i muscoli da allenare guardando quando sono stati allenati l'ultima volta e il volume settimanale (10-20 serie a settimana per muscolo, almeno 48 ore di recupero per un muscolo allenato pesante). Se l'utente indica cosa vuole allenare, rispettalo.
+- Preferisci gli esercizi che l'utente fa già (usa ESATTAMENTE lo stesso nome e attrezzo dello storico), così può confrontare i progressi. Aggiungi esercizi nuovi solo se servono a coprire un muscolo trascurato.
+- Per gli esercizi con storico, il carico segue la doppia progressione: se l'ultima volta ha chiuso tutte le serie al limite alto del range con margine, aumenta di poco (2,5 kg bilanciere, 1-2 kg manubri, il passo minimo della macchina); altrimenti stesso carico puntando a 1-2 ripetizioni in più. Per gli esercizi nuovi metti carico 0 e scrivi nella nota come sceglierlo (es. "carico con cui fai 10 ripetizioni lasciandone 2").
+- Ricomposizione in deficit: volume moderato, multiarticolari pesanti 6-10 ripetizioni, complementari 10-15, RPE 7-9.
+- Rispetta la durata indicata (circa 4-6 esercizi per 60 minuti).
+- Se nelle note recenti ci sono dolori o fastidi, evita gli esercizi che li peggiorano e dillo.
+Rispondi SOLO con JSON:
+{"titolo":string,"motivo":string,"esercizi":[{"esercizio":string,"attrezzo":string,"serie":number,"ripetizioni":string,"carico_kg":number,"rpe":number,"recupero":string,"nota":string}],"consigli":string}
+"titolo": breve, es. "Pull + braccia". "motivo": 1-2 frasi sul perché di questa scelta oggi. "ripetizioni": es. "8-10". "recupero": es. "2 min". "nota": breve, opzionale (es. "+1 rip. rispetto all'ultima volta"). "consigli": 1-2 frasi per la sessione (riscaldamento, cosa curare).`;
+  const d = await chatJson(sys, `RICHIESTA DI OGGI: ${request}\n\n${context}`);
+  const list = Array.isArray(d.esercizi) ? d.esercizi : Array.isArray(d.items) ? d.items : [];
+  const items = list.map(x => ({
+    name: String(x.esercizio || x.exercise || x.name || '').trim().slice(0, 60),
+    equipment: String(x.attrezzo || x.equipment || '').trim().slice(0, 60),
+    sets: Math.min(10, Math.round(num(x.serie ?? x.sets))),
+    reps: String(x.ripetizioni ?? x.reps ?? '').slice(0, 20),
+    weight: num(x.carico_kg ?? x.weight),
+    rpe: num(x.rpe),
+    rest: String(x.recupero ?? x.rest ?? '').slice(0, 20),
+    note: String(x.nota || x.note || '').slice(0, 200),
+  })).filter(x => x.name).slice(0, 10);
+  if (!items.length) throw new Error('L\'AI non ha proposto esercizi, riprova');
+  return {
+    title: String(d.titolo || d.title || 'Allenamento suggerito').slice(0, 60),
+    reason: String(d.motivo || d.reason || '').slice(0, 400),
+    items,
+    notes: String(d.consigli || d.notes || '').slice(0, 400),
+  };
+}
