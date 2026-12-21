@@ -93,13 +93,15 @@ function splitThoughts(raw) {
 }
 
 // Legge una risposta in streaming (SSE) e chiama onText(risposta, pensieri) con il testo accumulato finora.
-async function readStream(res, onText) {
+// onData() a ogni pezzo ricevuto (serve a capire se la connessione è ancora viva).
+async function readStream(res, onText, onData) {
   const reader = res.body.getReader();
   const dec = new TextDecoder();
   let buf = '', raw = '', extra = '';
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
+    onData();
     buf += dec.decode(value, { stream: true });
     const lines = buf.split('\n');
     buf = lines.pop();
@@ -117,25 +119,54 @@ async function readStream(res, onText) {
         // alcuni provider marcano i pezzi di ragionamento invece di usare i tag
         if (delta.extra_content?.google?.thought) extra += delta.content; else raw += delta.content;
       }
-      const sp = splitThoughts(raw);
-      onText(sp.answer, (extra + '\n' + sp.thought).trim());
+      if (onText) {
+        const sp = splitThoughts(raw);
+        onText(sp.answer, (extra + '\n' + sp.thought).trim());
+      }
     }
   }
   const sp = splitThoughts(raw);
   return { text: sp.answer, thoughts: (extra + '\n' + sp.thought).trim() };
 }
 
+// --- App in secondo piano ---
+// Sul telefono, quando cambi app, il sistema sospende la pagina e spesso chiude le connessioni aperte:
+// la richiesta all'AI muore senza errore o con "Failed to fetch". Tengo traccia di quando la pagina
+// torna visibile per far ripartire da sola la richiesta, invece di lasciarla bloccata.
+const hasDoc = typeof document !== 'undefined';
+const isHidden = () => hasDoc && document.visibilityState === 'hidden';
+const whenVisible = () => isHidden()
+  ? new Promise(r => { const f = () => { if (!isHidden()) { document.removeEventListener('visibilitychange', f); r(); } }; document.addEventListener('visibilitychange', f); })
+  : Promise.resolve();
+const STALE_MS = 6000;  // tornato nell'app: se in questo tempo non arriva niente, la connessione è morta
+const MAX_RESUMES = 3;
+
 async function callOnce({ baseUrl, model, apiKey, provider }, messages, { json, onText, think }) {
   const variants = variantsFor(provider, model, think);
   const gemini3 = /gemini/i.test(model) && !/gemini-[12]\./i.test(model);
   const key = `${model}|${think}`;
+  let resumes = 0;
   for (let k = rejectedVariant.get(key) || 0; k < variants.length; k++) {
     // Google sconsiglia di cambiare la temperatura sui Gemini 3+ (può rallentare o far ripetere il modello)
-    const body = { model, messages, ...(gemini3 ? {} : { temperature: 0.2 }), ...variants[k] };
+    const body = { model, messages, ...(gemini3 ? {} : { temperature: 0.2 }), ...variants[k], stream: true };
     if (json) body.response_format = { type: 'json_object' };
-    if (onText) body.stream = true;
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS[think] || TIMEOUT_MS.fast);
+    let why = '', wasHidden = isHidden(), lastData = Date.now(), staleTimer = null;
+    const abort = reason => { if (!why) { why = reason; ctrl.abort(); } };
+    let visibleAt = 0;
+    // un timeout che scatta in background (o appena tornati) non è colpa del modello: riparto
+    const onTimeout = () => abort(isHidden() || Date.now() - visibleAt < 3000 ? 'stale' : 'timeout');
+    let timer = setTimeout(onTimeout, TIMEOUT_MS[think] || TIMEOUT_MS.fast);
+    const onVis = () => {
+      if (isHidden()) { wasHidden = true; return; }
+      // di nuovo in primo piano: il tempo passato in background non conta per il timeout
+      const back = visibleAt = Date.now();
+      clearTimeout(timer);
+      timer = setTimeout(onTimeout, TIMEOUT_MS[think] || TIMEOUT_MS.fast);
+      clearTimeout(staleTimer);
+      staleTimer = setTimeout(() => { if (lastData < back) abort('stale'); }, STALE_MS);
+    };
+    if (hasDoc) document.addEventListener('visibilitychange', onVis);
     try {
       const res = await fetch(`${baseUrl}/chat/completions`, {
         method: 'POST',
@@ -143,6 +174,7 @@ async function callOnce({ baseUrl, model, apiKey, provider }, messages, { json, 
         body: JSON.stringify(body),
         signal: ctrl.signal,
       });
+      lastData = Date.now();
       if (!res.ok) {
         const txt = await res.text().catch(() => '');
         // parametro di ragionamento non accettato da questo modello: provo la variante successiva
@@ -152,23 +184,31 @@ async function callOnce({ baseUrl, model, apiKey, provider }, messages, { json, 
         }
         throw friendlyError(res.status, txt);
       }
-      if (onText && res.body && /event-stream/i.test(res.headers.get('content-type') || '')) {
-        return await readStream(res, onText);
+      if (res.body && /event-stream/i.test(res.headers.get('content-type') || '')) {
+        return await readStream(res, onText, () => { lastData = Date.now(); });
       }
       const data = await res.json();
       const msg = data.choices?.[0]?.message || {};
       const sp = splitThoughts(String(msg.content ?? ''));
       return { text: sp.answer, thoughts: [msg.reasoning_content || msg.reasoning || '', sp.thought].join('\n').trim() };
     } catch (e) {
-      if (e.name === 'AbortError') {
+      if (e.status) throw e;
+      // connessione interrotta mentre l'app era in background: aspetto che torni visibile e riparto
+      if ((why === 'stale' || (wasHidden && why !== 'timeout') || (wasHidden && isHidden())) && resumes < MAX_RESUMES) {
+        resumes++;
+        await whenVisible();
+        k--; // stessa variante
+        continue;
+      }
+      if (why === 'timeout') {
         const t = new Error('Il servizio AI non ha risposto in tempo, riprova');
         t.status = 504; // trattato come sovraccarico: passa al modello di riserva
         throw t;
       }
-      if (e.status) throw e;
       throw new Error('Connessione al servizio AI non riuscita (sei offline?)');
     } finally {
-      clearTimeout(timer);
+      clearTimeout(timer); clearTimeout(staleTimer);
+      if (hasDoc) document.removeEventListener('visibilitychange', onVis);
     }
   }
   throw new Error('Richiesta non accettata dal modello: controlla il nome del modello nelle Impostazioni');

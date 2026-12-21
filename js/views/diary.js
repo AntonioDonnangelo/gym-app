@@ -1,5 +1,6 @@
 import { all, put, remove, getSetting, setSetting, today } from '../db.js';
 import { estimateMeal, getAiConfig, nutritionChat } from '../ai.js';
+import { defineJob, startJob, watchJob, clearJob } from '../jobs.js';
 import { MACROS, sumMacros } from '../nutrition.js';
 import { weightAvg } from './body.js';
 import { itemText } from '../training.js';
@@ -94,6 +95,20 @@ function mdLite(text) {
   if (list) out.push(`<ul>${list.join('')}</ul>`);
   return out.join('');
 }
+
+// --- Lavori AI che proseguono anche cambiando scheda o bloccando lo schermo (vedi jobs.js) ---
+const EST = 'meal-estimate', CHAT = 'nutrition-chat';
+const aiMsg = err => String(err?.message || '').includes('Failed to fetch') ? 'Connessione al provider AI non riuscita (sei offline?)' : err?.message || 'Errore AI';
+defineJob(EST, ({ text, type }) => estimateMeal(text, type));
+defineJob(CHAT, async ({ q, day: d }, progress) => {
+  const [meals, profile, saved] = await Promise.all([all('meals'), getSetting('profile', {}), getSetting('nutritionChat')]);
+  const convo = saved?.date === today() ? saved.msgs || [] : [];
+  convo.push({ role: 'user', content: q });
+  const answer = await nutritionChat(await diaryContext(meals, profile, d), convo, t => progress(t));
+  convo.push({ role: 'assistant', content: answer });
+  await setSetting('nutritionChat', { date: today(), msgs: convo.slice(-20) });
+  return convo.slice(-20);
+});
 
 export default {
   title: 'Diario',
@@ -230,27 +245,38 @@ export default {
       $('#m-meal').textContent = '';
     };
 
-    $('#b-est').addEventListener('click', async () => {
+    // Stima AI: gira come lavoro in background, il risultato compare qui anche se nel frattempo
+    // hai cambiato scheda o bloccato lo schermo.
+    const showEstimate = j => {
+      const btn = $('#b-est');
+      if (j.state === 'running') {
+        btn.disabled = true; btn.textContent = 'Stimo…';
+        form.text.value ||= j.args.text;
+        say('Stima in corso: puoi cambiare scheda o bloccare lo schermo, il risultato ti aspetta qui.');
+        return;
+      }
+      btn.disabled = false; btn.textContent = '✨ Stima con AI';
+      clearJob(EST);
+      if (j.state === 'error') return say(aiMsg(j.error), false);
+      const res = j.result;
+      editing = null;
+      $('#f-title').textContent = 'Aggiungi pasto';
+      form.text.value = j.args.text;
+      form.type.value = j.args.type;
+      // se il testo nomina più pasti, le voci senza pasto vanno in quello selezionato
+      const groups = new Set(res.items.map(i => i.meal || form.type.value));
+      if (groups.size < 2) res.items.forEach(i => delete i.meal);
+      else res.items.forEach(i => { i.meal ||= form.type.value; });
+      openEditor(res.items, res.notes ? `Ipotesi AI: ${res.notes}` : '');
+      say(groups.size > 1
+        ? `Ho diviso in ${groups.size} pasti (${TYPES.filter(t => groups.has(t)).join(', ')}): controlla e correggi prima di salvare.`
+        : 'Stima pronta: controlla e correggi i valori prima di salvare.');
+    };
+    $('#b-est').addEventListener('click', () => {
       const text = form.text.value.trim();
       if (!text) return say('Descrivi prima cosa hai mangiato', false);
-      const btn = $('#b-est');
-      btn.disabled = true; btn.textContent = 'Stimo…';
-      say('');
-      try {
-        const res = await estimateMeal(text, form.type.value);
-        // se il testo nomina più pasti, le voci senza pasto vanno in quello selezionato
-        const groups = new Set(res.items.map(i => i.meal || form.type.value));
-        if (groups.size < 2) res.items.forEach(i => delete i.meal);
-        else res.items.forEach(i => { i.meal ||= form.type.value; });
-        openEditor(res.items, res.notes ? `Ipotesi AI: ${res.notes}` : '');
-        say(groups.size > 1
-          ? `Ho diviso in ${groups.size} pasti (${TYPES.filter(t => groups.has(t)).join(', ')}): controlla e correggi prima di salvare.`
-          : 'Stima pronta: controlla e correggi i valori prima di salvare.');
-      } catch (err) {
-        say(err.message.includes('Failed to fetch') ? 'Connessione al provider AI non riuscita (sei offline?)' : err.message, false);
-      } finally {
-        btn.disabled = false; btn.textContent = '✨ Stima con AI';
-      }
+      startJob(EST, EST, { text, type: form.type.value });
+      watchJob(EST, form, showEstimate);
     });
     $('#b-manual').addEventListener('click', () => {
       const name = form.text.value.trim().slice(0, 80);
@@ -378,48 +404,51 @@ export default {
     const saved = await getSetting('nutritionChat');
     let convo = saved?.date === today() ? saved.msgs || [] : []; // la conversazione dura un giorno
     const ask = $('#c-ask');
-    const drawChat = (pending = '', error = '') => {
+    // pendingQ: domanda in attesa di risposta; live: risposta che sta arrivando
+    const drawChat = (pending = '', error = '', pendingQ = '', live = '') => {
       $('#chat').innerHTML = convo.map(m => m.role === 'user'
         ? `<div class="bubble me">${esc(m.content)}</div>`
         : `<div class="ai-out fb bubble">${mdLite(m.content)}</div>`).join('')
-        + (pending ? `<div class="ai-out small muted bubble">${esc(pending)}</div>` : '')
+        + (pendingQ ? `<div class="bubble me">${esc(pendingQ)}</div>` : '')
+        + (live ? `<div class="ai-out fb bubble">${mdLite(live)}</div>` : '')
+        + (pending && !live ? `<div class="ai-out small muted bubble">${esc(pending)}</div>` : '')
         + (error ? `<div class="ai-out small err bubble">${esc(error)}</div>` : '');
       $('#chat-act').hidden = !convo.length;
     };
-    const send = async q => {
+    const busy = on => {
+      if (on) ask.dataset.busy = '1'; else delete ask.dataset.busy;
+      ask.querySelectorAll('button').forEach(b => { b.disabled = on; });
+    };
+    let wasRunning = false;
+    const showChat = j => {
+      if (j.state === 'running') {
+        busy(true); wasRunning = true;
+        drawChat('Sto guardando il tuo diario…', '', j.args.q, j.progress || '');
+        return;
+      }
+      busy(false);
+      clearJob(CHAT);
+      if (j.state === 'done') { convo = j.result; drawChat(); } else {
+        ask.q.value ||= j.args.q;
+        drawChat('', aiMsg(j.error));
+      }
+      if (wasRunning) $('#chat').lastElementChild?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    };
+    const send = q => {
       q = String(q || '').trim();
       if (!q || ask.dataset.busy) return;
       if (!ai.apiKey) return drawChat('', 'Inserisci una chiave AI gratuita nelle Impostazioni');
-      ask.dataset.busy = '1';
-      ask.querySelectorAll('button').forEach(b => { b.disabled = true; });
-      convo.push({ role: 'user', content: q });
       ask.q.value = '';
-      drawChat('Sto guardando il tuo diario…');
-      try {
-        // la risposta compare mentre il modello la scrive
-        let live = null;
-        const answer = await nutritionChat(await diaryContext(meals, profile, day), convo, t => {
-          if (!live) { drawChat(); live = document.createElement('div'); live.className = 'ai-out fb bubble'; $('#chat').append(live); }
-          live.innerHTML = mdLite(t);
-        });
-        convo.push({ role: 'assistant', content: answer });
-        await setSetting('nutritionChat', { date: today(), msgs: convo.slice(-20) });
-        drawChat();
-      } catch (err) {
-        convo.pop();
-        ask.q.value = q;
-        drawChat('', err.message.includes('Failed to fetch') ? 'Connessione al provider AI non riuscita (sei offline?)' : err.message);
-      } finally {
-        delete ask.dataset.busy;
-        ask.querySelectorAll('button').forEach(b => { b.disabled = false; });
-        $('#chat').lastElementChild?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      }
+      startJob(CHAT, CHAT, { q, day });
+      watchJob(CHAT, ask, showChat);
     };
     ask.addEventListener('submit', e => { e.preventDefault(); send(ask.q.value); });
     $('#chips').addEventListener('click', e => { const q = e.target.closest('[data-q]')?.dataset.q; if (q) send(q); });
     $('#b-new').addEventListener('click', async () => { convo = []; await setSetting('nutritionChat', null); drawChat(); });
     drawChat();
+    watchJob(CHAT, ask, showChat);
 
     resetForm();
+    watchJob(EST, form, showEstimate);
   },
 };

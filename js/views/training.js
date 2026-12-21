@@ -1,5 +1,6 @@
 import { all, put, remove, getSetting, setSetting, today } from '../db.js';
 import { getAiConfig, suggestLoad, trainingFeedback, parseWorkout, suggestWorkout } from '../ai.js';
+import { defineJob, startJob, watchJob, clearJob } from '../jobs.js';
 import { lineChart } from '../chart.js';
 import { weightAvg } from './body.js';
 import { sumMacros } from '../nutrition.js';
@@ -118,19 +119,42 @@ function loadContext(it, hist) {
 // Ragionamento del coach: testo dei "pensieri" del modello (riassunto), con **grassetto** come titoletti.
 const thoughtText = t => esc(t).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
 const thoughtsHtml = t => t ? `<details class="thoughts"><summary>🧠 Come ci ha ragionato</summary><div class="thinking">${thoughtText(t)}</div></details>` : '';
-// Mostra in "out" i pensieri del modello mentre lavora; restituisce la callback da passare all'AI.
-function liveThoughts(out, label) {
-  let box = null;
-  return th => {
-    if (!box) {
-      out.className = 'ai-out small';
-      out.innerHTML = `<div class="muted">🧠 ${esc(label)}</div><div class="thinking live"></div>`;
-      box = out.querySelector('.thinking');
-    }
-    box.innerHTML = thoughtText(th);
-    box.scrollTop = box.scrollHeight;
-  };
+// Mostra in "out" il lavoro AI in corso: i pensieri del modello se ci sono, altrimenti un messaggio d'attesa.
+function showThinking(out, label, waitText, th) {
+  out.hidden = false;
+  if (!th) { out.className = 'ai-out small muted'; out.textContent = waitText; return; }
+  let box = out.querySelector('.thinking.live');
+  if (!box) {
+    out.className = 'ai-out small';
+    out.innerHTML = `<div class="muted">🧠 ${esc(label)}</div><div class="thinking live"></div>`;
+    box = out.querySelector('.thinking');
+  }
+  box.innerHTML = thoughtText(th);
+  box.scrollTop = box.scrollHeight;
 }
+
+// Lavori AI del coach: proseguono anche se cambi scheda o blocchi lo schermo (vedi jobs.js) e salvano da soli il risultato.
+const JOB_COACH = 'coach', JOB_SUGGEST = 'workout-suggest', JOB_SFB = 'session-feedback';
+defineJob(JOB_COACH, async (_, progress) => {
+  const workouts = await all('workouts');
+  const f = { ...(await trainingFeedback(await coachContext(workouts), 'generale', progress)), at: today() };
+  await setSetting('trainingFeedback', f);
+  return f;
+});
+defineJob(JOB_SFB, async ({ id }, progress) => {
+  const workouts = await all('workouts');
+  const w = workouts.find(x => x.id === id);
+  if (!w) throw new Error('Sessione non trovata');
+  const f = { ...(await trainingFeedback(await coachContext(workouts, { session: w }), 'sessione', progress)), at: today() };
+  await put('workouts', { ...w, aiFeedback: f });
+  return f;
+});
+defineJob(JOB_SUGGEST, async ({ request }, progress) => {
+  const [workouts, override] = await Promise.all([all('workouts'), getSetting('exerciseMuscles', {})]);
+  const plan = await suggestWorkout(await suggestContext(workouts, override || {}), request, progress);
+  await setSetting('workoutSuggestion', { at: today(), request, plan });
+  return plan;
+});
 
 const feedbackHtml = f => `
   ${f.summary ? `<p style="margin-top:0">${esc(f.summary)}</p>` : ''}
@@ -564,20 +588,27 @@ function renderHistory({ pane, workouts, ai, override, rerender }) {
       await remove('workouts', w.id);
       rerender();
     } else if (b.dataset.act === 'fb') {
-      const out = card.querySelector('.ai-out');
-      b.disabled = true; b.textContent = 'Analizzo…';
-      out.hidden = false; out.className = 'ai-out small muted'; out.textContent = 'Il coach sta guardando la sessione…';
-      try {
-        const f = await trainingFeedback(await coachContext(workouts, { session: w }), 'sessione', liveThoughts(out, 'Il coach sta ragionando…'));
-        await put('workouts', { ...w, aiFeedback: { ...f, at: today() } });
-        w.aiFeedback = f;
-        out.className = 'ai-out'; out.innerHTML = thoughtsHtml(f.thoughts) + feedbackHtml(f);
-      } catch (err) {
-        out.className = 'ai-out small err'; out.textContent = aiErr(err);
-      } finally {
-        b.disabled = false; b.textContent = '✨ Rifai feedback';
-      }
+      startJob(`${JOB_SFB}:${w.id}`, JOB_SFB, { id: w.id });
+      watchSessionFb(card, w);
     }
+  });
+  // feedback di sessione in corso o finiti mentre eri altrove
+  const watchSessionFb = (card, w) => watchJob(`${JOB_SFB}:${w.id}`, card, j => {
+    const b = card.querySelector('[data-act="fb"]'), out = card.querySelector('.ai-out');
+    if (j.state === 'running') {
+      b.disabled = true; b.textContent = 'Analizzo…';
+      showThinking(out, 'Il coach sta ragionando…', 'Il coach sta guardando la sessione… (puoi cambiare scheda o bloccare lo schermo)', j.progress);
+      return;
+    }
+    clearJob(`${JOB_SFB}:${w.id}`);
+    b.disabled = false; b.textContent = '✨ Rifai feedback';
+    if (j.state === 'error') { out.className = 'ai-out small err'; out.textContent = j.error.message; return; }
+    w.aiFeedback = j.result;
+    out.className = 'ai-out'; out.innerHTML = thoughtsHtml(j.result.thoughts) + feedbackHtml(j.result);
+  });
+  pane.querySelectorAll('#sessions [data-id]').forEach(card => {
+    const w = workouts.find(x => x.id === card.dataset.id);
+    if (w) watchSessionFb(card, w);
   });
 }
 
@@ -700,25 +731,29 @@ async function renderAi({ pane, workouts, ai, override, rerender }) {
     ui.sDur = v;
     $('#s-dur').querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.v === v));
   });
-  $('#s-go').addEventListener('click', async () => {
+  const showSuggest = j => {
     const b = $('#s-go'), out = $('#s-out');
-    b.disabled = true; b.textContent = 'Ci penso…';
-    $('#s-act').hidden = true; $('#s-msg').textContent = '';
-    out.hidden = false; out.className = 'ai-out small muted'; out.textContent = 'Guardo i tuoi ultimi allenamenti…';
+    if (j.state === 'running') {
+      b.disabled = true; b.textContent = 'Ci penso…';
+      $('#s-act').hidden = true; $('#s-msg').textContent = '';
+      showThinking(out, 'Sto ragionando sul tuo allenamento di oggi…', 'Guardo i tuoi ultimi allenamenti… (puoi cambiare scheda o bloccare lo schermo)', j.progress);
+      return;
+    }
+    clearJob(JOB_SUGGEST);
+    b.disabled = !ai.apiKey; b.textContent = '✨ Suggerisci allenamento';
+    if (j.state === 'error') { out.className = 'ai-out small err'; out.textContent = j.error.message; return; }
+    plan = j.result;
+    out.className = 'ai-out'; out.innerHTML = thoughtsHtml(plan.thoughts) + planHtml(plan, workouts, known);
+    $('#s-act').hidden = false;
+  };
+  $('#s-go').addEventListener('click', () => {
     const note = $('#s-note').value.trim();
     const request = [ui.sFocus === 'auto' ? 'scegli tu cosa allenare in base al recupero dei muscoli' : `allenare ${ui.sFocus}`,
       `durata circa ${ui.sDur} minuti`, note && `note: ${note}`].filter(Boolean).join('; ');
-    try {
-      plan = await suggestWorkout(await suggestContext(workouts, override), request, liveThoughts(out, 'Sto ragionando sul tuo allenamento di oggi…'));
-      await setSetting('workoutSuggestion', { at: today(), request, plan });
-      out.className = 'ai-out'; out.innerHTML = thoughtsHtml(plan.thoughts) + planHtml(plan, workouts, known);
-      $('#s-act').hidden = false;
-    } catch (err) {
-      out.className = 'ai-out small err'; out.textContent = aiErr(err);
-    } finally {
-      b.disabled = !ai.apiKey; b.textContent = '✨ Suggerisci allenamento';
-    }
+    startJob(JOB_SUGGEST, JOB_SUGGEST, { request });
+    watchJob(JOB_SUGGEST, $('#s-go'), showSuggest);
   });
+  watchJob(JOB_SUGGEST, $('#s-go'), showSuggest);
   $('#s-use').addEventListener('click', async () => {
     if (!plan) return;
     if (draft.id || draft.items.some(it => (it.kind === 'cardio' ? it.distance || it.seconds : validSets(it).length))) {
@@ -731,20 +766,24 @@ async function renderAi({ pane, workouts, ai, override, rerender }) {
     rerender();
   });
 
-  $('#fb-go')?.addEventListener('click', async () => {
+  const showCoach = j => {
     const b = $('#fb-go'), out = $('#fb-out');
-    b.disabled = true; b.textContent = 'Analizzo…';
-    out.hidden = false; out.className = 'ai-out small muted'; out.textContent = 'Il coach sta guardando i tuoi dati…';
-    try {
-      const f = { ...(await trainingFeedback(await coachContext(workouts), 'generale', liveThoughts(out, 'Il coach sta ragionando sui tuoi dati…'))), at: today() };
-      await setSetting('trainingFeedback', f);
-      out.className = 'ai-out'; out.innerHTML = `<p class="small muted">Ultima analisi: oggi</p>${thoughtsHtml(f.thoughts)}${feedbackHtml(f)}`;
-    } catch (err) {
-      out.className = 'ai-out small err'; out.textContent = aiErr(err);
-    } finally {
-      b.disabled = false; b.textContent = 'Aggiorna analisi';
+    if (j.state === 'running') {
+      b.disabled = true; b.textContent = 'Analizzo…';
+      showThinking(out, 'Il coach sta ragionando sui tuoi dati…', 'Il coach sta guardando i tuoi dati… (puoi cambiare scheda o bloccare lo schermo)', j.progress);
+      return;
     }
+    clearJob(JOB_COACH);
+    b.disabled = false; b.textContent = 'Aggiorna analisi';
+    if (j.state === 'error') { out.className = 'ai-out small err'; out.textContent = j.error.message; return; }
+    const f = j.result;
+    out.className = 'ai-out'; out.innerHTML = `<p class="small muted">Ultima analisi: oggi</p>${thoughtsHtml(f.thoughts)}${feedbackHtml(f)}`;
+  };
+  $('#fb-go')?.addEventListener('click', () => {
+    startJob(JOB_COACH, JOB_COACH, {});
+    watchJob(JOB_COACH, $('#fb-go'), showCoach);
   });
+  if ($('#fb-go')) watchJob(JOB_COACH, $('#fb-go'), showCoach);
 }
 
 // ---------------- Progressi ----------------
