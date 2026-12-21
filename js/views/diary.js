@@ -396,7 +396,12 @@ export default {
       ask.q.value = '';
       drawChat('Sto guardando il tuo diario…');
       try {
-        const answer = await nutritionChat(await diaryContext(meals, profile, day), convo);
+        // la risposta compare mentre il modello la scrive
+        let live = null;
+        const answer = await nutritionChat(await diaryContext(meals, profile, day), convo, t => {
+          if (!live) { drawChat(); live = document.createElement('div'); live.className = 'ai-out fb bubble'; $('#chat').append(live); }
+          live.innerHTML = mdLite(t);
+        });
         convo.push({ role: 'assistant', content: answer });
         await setSetting('nutritionChat', { date: today(), msgs: convo.slice(-20) });
         drawChat();

@@ -60,27 +60,125 @@ function friendlyError(status, txt) {
   return e;
 }
 
-async function callOnce({ baseUrl, model, apiKey }, messages, json) {
-  const body = { model, messages, temperature: 0.2 };
-  if (json) body.response_format = { type: 'json_object' };
-  let res;
-  try {
-    res = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify(body),
-    });
-  } catch {
-    throw new Error('Connessione al servizio AI non riuscita (sei offline?)');
+// Quanto "ragionamento" chiedere al modello. Due modalità:
+// - 'fast' (stime, lettura allenamento, carichi): ragionamento al minimo, risposta molto più rapida.
+// - 'deep' (coach, allenamento suggerito): ragionamento predefinito del modello, chiedendo anche il
+//   riassunto dei "pensieri" da mostrare mentre lavora.
+// Restituisce varianti del corpo della richiesta da provare in ordine: se il modello ne rifiuta una (400)
+// passo alla successiva; l'ultima è sempre senza parametri extra.
+function variantsFor(provider, model, think) {
+  if (provider !== 'gemini' && !/gemini/i.test(model)) return [{}];
+  if (think === 'deep') return [{ extra_body: { google: { thinking_config: { include_thoughts: true } } } }, {}];
+  if (/gemini-2\.5-pro/i.test(model)) return [{ reasoning_effort: 'low' }, {}];
+  if (/gemini-2\.5/i.test(model)) return [{ reasoning_effort: 'none' }, {}];
+  return [{ reasoning_effort: 'minimal' }, { reasoning_effort: 'low' }, {}];
+}
+const rejectedVariant = new Map(); // "modello|modalità" -> indice della prima variante ancora da provare
+const TIMEOUT_MS = { fast: 45000, deep: 120000 };
+
+// Separa i "pensieri" dalla risposta. Gemini (compatibilità OpenAI) li mette nel testo tra <thought>…</thought>,
+// altri provider in un campo a parte (reasoning_content / reasoning).
+function splitThoughts(raw) {
+  let thought = '', answer = '', rest = raw;
+  for (;;) {
+    const a = rest.indexOf('<thought>');
+    if (a < 0) { answer += rest; break; }
+    answer += rest.slice(0, a);
+    const b = rest.indexOf('</thought>', a);
+    if (b < 0) { thought += rest.slice(a + 9); break; }
+    thought += rest.slice(a + 9, b) + '\n';
+    rest = rest.slice(b + 10);
   }
-  if (!res.ok) throw friendlyError(res.status, await res.text().catch(() => ''));
-  const data = await res.json();
-  return data.choices?.[0]?.message?.content ?? '';
+  return { thought: thought.trim(), answer: answer.trim() };
 }
 
-export async function chat(messages, { json = false, cfg } = {}) {
+// Legge una risposta in streaming (SSE) e chiama onText(risposta, pensieri) con il testo accumulato finora.
+async function readStream(res, onText) {
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '', raw = '', extra = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    const lines = buf.split('\n');
+    buf = lines.pop();
+    for (const line of lines) {
+      const t = line.trim();
+      if (!t.startsWith('data:')) continue;
+      const payload = t.slice(5).trim();
+      if (payload === '[DONE]') continue;
+      let delta;
+      try { delta = JSON.parse(payload).choices?.[0]?.delta; } catch { continue; } // riga di servizio
+      if (!delta) continue;
+      const r = delta.reasoning_content || delta.reasoning;
+      if (typeof r === 'string') extra += r;
+      if (typeof delta.content === 'string') {
+        // alcuni provider marcano i pezzi di ragionamento invece di usare i tag
+        if (delta.extra_content?.google?.thought) extra += delta.content; else raw += delta.content;
+      }
+      const sp = splitThoughts(raw);
+      onText(sp.answer, (extra + '\n' + sp.thought).trim());
+    }
+  }
+  const sp = splitThoughts(raw);
+  return { text: sp.answer, thoughts: (extra + '\n' + sp.thought).trim() };
+}
+
+async function callOnce({ baseUrl, model, apiKey, provider }, messages, { json, onText, think }) {
+  const variants = variantsFor(provider, model, think);
+  const gemini3 = /gemini/i.test(model) && !/gemini-[12]\./i.test(model);
+  const key = `${model}|${think}`;
+  for (let k = rejectedVariant.get(key) || 0; k < variants.length; k++) {
+    // Google sconsiglia di cambiare la temperatura sui Gemini 3+ (può rallentare o far ripetere il modello)
+    const body = { model, messages, ...(gemini3 ? {} : { temperature: 0.2 }), ...variants[k] };
+    if (json) body.response_format = { type: 'json_object' };
+    if (onText) body.stream = true;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS[think] || TIMEOUT_MS.fast);
+    try {
+      const res = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        // parametro di ragionamento non accettato da questo modello: provo la variante successiva
+        if (res.status === 400 && k < variants.length - 1 && /reason|think|effort|budget|level|extra_body|include|unknown|invalid/i.test(txt)) {
+          rejectedVariant.set(key, k + 1);
+          continue;
+        }
+        throw friendlyError(res.status, txt);
+      }
+      if (onText && res.body && /event-stream/i.test(res.headers.get('content-type') || '')) {
+        return await readStream(res, onText);
+      }
+      const data = await res.json();
+      const msg = data.choices?.[0]?.message || {};
+      const sp = splitThoughts(String(msg.content ?? ''));
+      return { text: sp.answer, thoughts: [msg.reasoning_content || msg.reasoning || '', sp.thought].join('\n').trim() };
+    } catch (e) {
+      if (e.name === 'AbortError') {
+        const t = new Error('Il servizio AI non ha risposto in tempo, riprova');
+        t.status = 504; // trattato come sovraccarico: passa al modello di riserva
+        throw t;
+      }
+      if (e.status) throw e;
+      throw new Error('Connessione al servizio AI non riuscita (sei offline?)');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error('Richiesta non accettata dal modello: controlla il nome del modello nelle Impostazioni');
+}
+
+// onText(risposta, pensieri): se presente, la risposta arriva in streaming e si può mostrare mentre si scrive.
+// think: 'fast' | 'deep' (vedi variantsFor). full: restituisce {text, thoughts} invece del solo testo.
+export async function chat(messages, { json = false, cfg, onText, think = 'fast', full = false } = {}) {
   cfg = cfg || (await getAiConfig());
-  const main = resolve(cfg);
+  const main = { ...resolve(cfg), provider: cfg.provider };
   if (!main.apiKey) throw new Error('Inserisci la chiave API nelle Impostazioni');
   if (!main.baseUrl || !main.model) throw new Error('Configura URL e modello nelle Impostazioni');
   const models = [main.model, ...(BACKUP_MODELS[cfg.provider] || []).filter(m => m !== main.model)];
@@ -88,13 +186,16 @@ export async function chat(messages, { json = false, cfg } = {}) {
   for (const [i, model] of models.entries()) {
     // sul modello principale riprovo una volta dopo una breve pausa (i sovraccarichi di solito durano poco)
     for (let attempt = 0; attempt < (i === 0 ? 2 : 1); attempt++) {
+      let started = false;
+      const cb = onText && ((t, th) => { started = true; onText(t, th); });
       try {
-        return await callOnce({ ...main, model }, messages, json);
+        const out = await callOnce({ ...main, model }, messages, { json, onText: cb, think });
+        return full ? out : out.text;
       } catch (e) {
         last = e;
         const busy = e.status === 429 || e.status >= 500;
-        if (!busy) throw e;
-        if (attempt === 0 && i === 0 && e.status !== 429) await wait(1500); else break;
+        if (!busy || started) throw e;
+        if (attempt === 0 && i === 0 && e.status !== 429 && e.status !== 504) await wait(1000); else break;
       }
     }
   }
@@ -115,16 +216,21 @@ export function parseJson(text) {
 }
 
 // Chiamata che deve restituire JSON. Alcuni modelli/provider non supportano response_format: riprovo senza.
-async function chatJson(sys, user) {
+// opts.think 'deep' + opts.onThought(pensieri): mostra il ragionamento del modello mentre lavora.
+// Restituisce il JSON; se ci sono pensieri li aggiunge in _thoughts.
+async function chatJson(sys, user, { think = 'fast', onThought } = {}) {
   const msgs = [{ role: 'system', content: sys }, { role: 'user', content: user }];
+  const opts = { think, full: true, onText: onThought && ((_, th) => { if (th) onThought(th); }) };
   let out;
   try {
-    out = await chat(msgs, { json: true });
+    out = await chat(msgs, { ...opts, json: true });
   } catch (e) {
     if (e.status !== 400 && e.status !== 422) throw e;
-    out = await chat(msgs);
+    out = await chat(msgs, opts);
   }
-  return parseJson(out);
+  const data = parseJson(out.text);
+  if (out.thoughts) data._thoughts = out.thoughts.slice(0, 6000);
+  return data;
 }
 
 const num = v => {
@@ -196,15 +302,16 @@ Rispondi SOLO con JSON:
 
 // Feedback generale sull'allenamento (con dati di corpo e alimentazione come contesto).
 // Risposta: {summary, good[], improve[], next[]}
-export async function trainingFeedback(context, focus = 'generale') {
+export async function trainingFeedback(context, focus = 'generale', onThought) {
   const sys = `${COACH}
 Analizza i dati dell'utente e dai un feedback ${focus === 'sessione' ? "sulla sessione indicata, confrontandola con le precedenti" : 'sulle ultime settimane di allenamento'}.
 Collega allenamento, andamento del corpo e alimentazione quando i dati ci sono.
 Rispondi SOLO con JSON:
 {"valutazione":string,"punti_forza":[string],"da_migliorare":[string],"prossimi_passi":[string]}
 "valutazione": 2-3 frasi. Le liste: massimo 4 voci brevi ciascuna, con numeri concreti (carichi, serie, grammi) quando possibile.`;
-  const d = await chatJson(sys, context);
+  const d = await chatJson(sys, context, { think: 'deep', onThought });
   const out = {
+    thoughts: d._thoughts || '',
     summary: String(d.valutazione || d.summary || '').slice(0, 800),
     good: strList(d.punti_forza || d.good),
     improve: strList(d.da_migliorare || d.improve),
@@ -236,7 +343,7 @@ Rispondi SOLO con JSON:
 // --- Analisi dell'alimentazione (domande libere sul diario) ---
 // context: dati del diario in testo; history: [{role:'user'|'assistant', content}] della conversazione in corso.
 // Risposta in testo semplice con un markdown minimo (elenchi "- " e **grassetto**).
-export async function nutritionChat(context, history) {
+export async function nutritionChat(context, history, onText) {
   const sys = `Sei un nutrizionista sportivo esperto di cucina italiana e di ricomposizione corporea (perdere grasso mantenendo o aumentando la massa muscolare, in leggero deficit calorico con proteine alte).
 Rispondi alle domande dell'utente sul suo diario alimentare usando SOLO i dati qui sotto. Dai del tu, in italiano, concreto e sintetico (massimo 150 parole salvo richiesta diversa).
 Regole:
@@ -249,7 +356,7 @@ Regole:
 
 DATI DELL'UTENTE
 ${context}`;
-  const out = await chat([{ role: 'system', content: sys }, ...history.slice(-10)]);
+  const out = await chat([{ role: 'system', content: sys }, ...history.slice(-10)], { onText });
   const text = String(out || '').trim();
   if (!text) throw new Error('Risposta AI vuota, riprova');
   return text.slice(0, 4000);
@@ -258,7 +365,7 @@ ${context}`;
 // --- Suggerimento allenamento ---
 // context: dati dell'utente in testo (storico, muscoli, corpo, alimentazione); request: cosa vuole fare oggi.
 // Risposta: {title, reason, items:[{name, equipment, sets, reps, weight, rpe, rest, note}], notes}
-export async function suggestWorkout(context, request) {
+export async function suggestWorkout(context, request, onThought) {
   const sys = `${COACH}
 Devi proporre l'allenamento di OGGI, con esercizi, serie, ripetizioni e carico per ognuno, basandoti su quello che l'utente ha fatto.
 Regole:
@@ -271,7 +378,7 @@ Regole:
 Rispondi SOLO con JSON:
 {"titolo":string,"motivo":string,"esercizi":[{"esercizio":string,"attrezzo":string,"serie":number,"ripetizioni":string,"carico_kg":number,"rpe":number,"recupero":string,"nota":string}],"consigli":string}
 "titolo": breve, es. "Pull + braccia". "motivo": 1-2 frasi sul perché di questa scelta oggi. "ripetizioni": es. "8-10". "recupero": es. "2 min". "nota": breve, opzionale (es. "+1 rip. rispetto all'ultima volta"). "consigli": 1-2 frasi per la sessione (riscaldamento, cosa curare).`;
-  const d = await chatJson(sys, `RICHIESTA DI OGGI: ${request}\n\n${context}`);
+  const d = await chatJson(sys, `RICHIESTA DI OGGI: ${request}\n\n${context}`, { think: 'deep', onThought });
   const list = Array.isArray(d.esercizi) ? d.esercizi : Array.isArray(d.items) ? d.items : [];
   const items = list.map(x => ({
     name: String(x.esercizio || x.exercise || x.name || '').trim().slice(0, 60),
@@ -286,6 +393,7 @@ Rispondi SOLO con JSON:
   if (!items.length) throw new Error('L\'AI non ha proposto esercizi, riprova');
   return {
     title: String(d.titolo || d.title || 'Allenamento suggerito').slice(0, 60),
+    thoughts: d._thoughts || '',
     reason: String(d.motivo || d.reason || '').slice(0, 400),
     items,
     notes: String(d.consigli || d.notes || '').slice(0, 400),

@@ -115,6 +115,23 @@ function loadContext(it, hist) {
   return lines.join('\n');
 }
 
+// Ragionamento del coach: testo dei "pensieri" del modello (riassunto), con **grassetto** come titoletti.
+const thoughtText = t => esc(t).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+const thoughtsHtml = t => t ? `<details class="thoughts"><summary>🧠 Come ci ha ragionato</summary><div class="thinking">${thoughtText(t)}</div></details>` : '';
+// Mostra in "out" i pensieri del modello mentre lavora; restituisce la callback da passare all'AI.
+function liveThoughts(out, label) {
+  let box = null;
+  return th => {
+    if (!box) {
+      out.className = 'ai-out small';
+      out.innerHTML = `<div class="muted">🧠 ${esc(label)}</div><div class="thinking live"></div>`;
+      box = out.querySelector('.thinking');
+    }
+    box.innerHTML = thoughtText(th);
+    box.scrollTop = box.scrollHeight;
+  };
+}
+
 const feedbackHtml = f => `
   ${f.summary ? `<p style="margin-top:0">${esc(f.summary)}</p>` : ''}
   ${[['👍 Punti di forza', f.good], ['🔧 Da migliorare', f.improve], ['➡️ Prossimi passi', f.next]].filter(([, l]) => l?.length)
@@ -483,7 +500,7 @@ function renderHistory({ pane, workouts, ai, override, rerender }) {
         ${(w.items || []).map(it => `<div class="meal-item"><span>${esc(it.name)}${it.equipment ? ` <span class="muted small">${esc(it.equipment)}</span>` : ''}</span>
           <span class="small">${esc(it.kind === 'cardio' ? cardioText(it) : setsText(it))}</span></div>`).join('')}
         ${w.notes ? `<p class="small muted">${esc(w.notes)}</p>` : ''}
-        <div class="ai-out" ${w.aiFeedback ? '' : 'hidden'}>${w.aiFeedback ? feedbackHtml(w.aiFeedback) : ''}</div>
+        <div class="ai-out" ${w.aiFeedback ? '' : 'hidden'}>${w.aiFeedback ? thoughtsHtml(w.aiFeedback.thoughts) + feedbackHtml(w.aiFeedback) : ''}</div>
         <div class="smap mt6" hidden></div>
         <div class="row tight mt6">
           <button type="button" data-act="fb" ${ai.apiKey ? '' : 'disabled'}>✨ ${w.aiFeedback ? 'Rifai feedback' : 'Feedback AI'}</button>
@@ -551,10 +568,10 @@ function renderHistory({ pane, workouts, ai, override, rerender }) {
       b.disabled = true; b.textContent = 'Analizzo…';
       out.hidden = false; out.className = 'ai-out small muted'; out.textContent = 'Il coach sta guardando la sessione…';
       try {
-        const f = await trainingFeedback(await coachContext(workouts, { session: w }), 'sessione');
+        const f = await trainingFeedback(await coachContext(workouts, { session: w }), 'sessione', liveThoughts(out, 'Il coach sta ragionando…'));
         await put('workouts', { ...w, aiFeedback: { ...f, at: today() } });
         w.aiFeedback = f;
-        out.className = 'ai-out'; out.innerHTML = feedbackHtml(f);
+        out.className = 'ai-out'; out.innerHTML = thoughtsHtml(f.thoughts) + feedbackHtml(f);
       } catch (err) {
         out.className = 'ai-out small err'; out.textContent = aiErr(err);
       } finally {
@@ -658,14 +675,14 @@ async function renderAi({ pane, workouts, ai, override, rerender }) {
       <input id="s-note" maxlength="200" placeholder="es. palestra affollata, niente panca; spalla un po' dolorante">
       <button type="button" class="primary mt6" id="s-go" ${ai.apiKey ? '' : 'disabled'}>✨ Suggerisci allenamento</button>
       ${ai.apiKey ? '' : '<p class="small muted">Serve una chiave AI gratuita nelle <a href="#/impostazioni">Impostazioni</a>.</p>'}
-      <div class="ai-out" id="s-out" ${sug ? '' : 'hidden'}>${sug ? `<p class="small muted" style="margin-top:0">Proposta di ${esc(fmtDay(sug.at).toLowerCase())}</p>${planHtml(sug.plan, workouts, known)}` : ''}</div>
+      <div class="ai-out" id="s-out" ${sug ? '' : 'hidden'}>${sug ? `<p class="small muted" style="margin-top:0">Proposta di ${esc(fmtDay(sug.at).toLowerCase())}</p>${thoughtsHtml(sug.plan.thoughts)}${planHtml(sug.plan, workouts, known)}` : ''}</div>
       <div class="row" id="s-act" ${sug ? '' : 'hidden'}><button type="button" class="primary" id="s-use">Inizia questa sessione</button></div>
       <div class="msg" id="s-msg"></div>
     </div>
     <div class="card">
       <h2>✨ Coach AI</h2>
       <p class="small muted" style="margin-top:0">Analizza le ultime 4 settimane di allenamento insieme a peso, misure e alimentazione.</p>
-      <div class="ai-out" id="fb-out" ${saved ? '' : 'hidden'}>${saved ? `<p class="small muted">Ultima analisi: ${esc(fmtDay(saved.at).toLowerCase())}</p>${feedbackHtml(saved)}` : ''}</div>
+      <div class="ai-out" id="fb-out" ${saved ? '' : 'hidden'}>${saved ? `<p class="small muted">Ultima analisi: ${esc(fmtDay(saved.at).toLowerCase())}</p>${thoughtsHtml(saved.thoughts)}${feedbackHtml(saved)}` : ''}</div>
       <button type="button" class="primary mt6" id="fb-go" ${ai.apiKey && workouts.length ? '' : 'disabled'}>${saved ? 'Aggiorna analisi' : 'Analizza il mio allenamento'}</button>
     </div>`;
 
@@ -692,9 +709,9 @@ async function renderAi({ pane, workouts, ai, override, rerender }) {
     const request = [ui.sFocus === 'auto' ? 'scegli tu cosa allenare in base al recupero dei muscoli' : `allenare ${ui.sFocus}`,
       `durata circa ${ui.sDur} minuti`, note && `note: ${note}`].filter(Boolean).join('; ');
     try {
-      plan = await suggestWorkout(await suggestContext(workouts, override), request);
+      plan = await suggestWorkout(await suggestContext(workouts, override), request, liveThoughts(out, 'Sto ragionando sul tuo allenamento di oggi…'));
       await setSetting('workoutSuggestion', { at: today(), request, plan });
-      out.className = 'ai-out'; out.innerHTML = planHtml(plan, workouts, known);
+      out.className = 'ai-out'; out.innerHTML = thoughtsHtml(plan.thoughts) + planHtml(plan, workouts, known);
       $('#s-act').hidden = false;
     } catch (err) {
       out.className = 'ai-out small err'; out.textContent = aiErr(err);
@@ -719,9 +736,9 @@ async function renderAi({ pane, workouts, ai, override, rerender }) {
     b.disabled = true; b.textContent = 'Analizzo…';
     out.hidden = false; out.className = 'ai-out small muted'; out.textContent = 'Il coach sta guardando i tuoi dati…';
     try {
-      const f = { ...(await trainingFeedback(await coachContext(workouts))), at: today() };
+      const f = { ...(await trainingFeedback(await coachContext(workouts), 'generale', liveThoughts(out, 'Il coach sta ragionando sui tuoi dati…'))), at: today() };
       await setSetting('trainingFeedback', f);
-      out.className = 'ai-out'; out.innerHTML = `<p class="small muted">Ultima analisi: oggi</p>${feedbackHtml(f)}`;
+      out.className = 'ai-out'; out.innerHTML = `<p class="small muted">Ultima analisi: oggi</p>${thoughtsHtml(f.thoughts)}${feedbackHtml(f)}`;
     } catch (err) {
       out.className = 'ai-out small err'; out.textContent = aiErr(err);
     } finally {

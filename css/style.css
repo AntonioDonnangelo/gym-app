@@ -178,3 +178,8 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .chips button { font-size: .82rem; padding: 6px 10px; border-radius: 999px; }
 #b-ask { flex: none; min-width: 48px; }
+/* Ragionamento del coach AI */
+.thinking { white-space: pre-wrap; font-size: 13px; color: var(--muted, #9ca3af); max-height: 220px; overflow-y: auto; margin-top: 6px; line-height: 1.4; }
+.thinking strong { color: inherit; }
+.thinking.live { border-left: 2px solid var(--line); padding-left: 8px; }
+details.thoughts { margin: 0 0 8px; } details.thoughts summary { font-size: 13px; }
