@@ -3,6 +3,7 @@ import body from './views/body.js';
 import diary from './views/diary.js';
 import training from './views/training.js';
 import settings from './views/settings.js';
+import { resumeJobs } from './jobs.js';
 
 // Per aggiungere una sezione: crea js/views/<nome>.js che esporta
 // { title, render(el) } e registrala qui.
@@ -37,6 +38,8 @@ async function navigate() {
   window.scrollTo(0, 0);
 }
 
+// riprende i lavori AI rimasti a metà se il telefono aveva chiuso la pagina
+resumeJobs();
 window.addEventListener('hashchange', navigate);
 navigate();
 
