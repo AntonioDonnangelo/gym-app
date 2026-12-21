@@ -60,27 +60,95 @@ function friendlyError(status, txt) {
   return e;
 }
 
-async function callOnce({ baseUrl, model, apiKey }, messages, json) {
-  const body = { model, messages, temperature: 0.2 };
-  if (json) body.response_format = { type: 'json_object' };
-  let res;
-  try {
-    res = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify(body),
-    });
-  } catch {
-    throw new Error('Connessione al servizio AI non riuscita (sei offline?)');
+// Quanto "ragionamento" chiedere al modello prima della risposta. I Gemini recenti ragionano a lungo
+// per impostazione predefinita (livello medium): per stime e consigli basta il minimo, ed è molto più veloce.
+// Lista dei valori da provare in ordine; se il modello ne rifiuta uno (400) passo al successivo, poi a nessuno.
+function effortsFor(provider, model) {
+  if (provider !== 'gemini' && !/gemini/i.test(model)) return [];
+  if (/gemini-2\.5-pro/i.test(model)) return ['low'];
+  if (/gemini-2\.5/i.test(model)) return ['none'];
+  return ['minimal', 'low'];
+}
+const rejectedEffort = new Map(); // modello -> indice del primo livello ancora da provare
+const TIMEOUT_MS = 45000;
+
+// Legge una risposta in streaming (SSE) e chiama onText con il testo accumulato finora.
+async function readStream(res, onText) {
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '', out = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    const lines = buf.split('\n');
+    buf = lines.pop();
+    for (const line of lines) {
+      const t = line.trim();
+      if (!t.startsWith('data:')) continue;
+      const payload = t.slice(5).trim();
+      if (payload === '[DONE]') continue;
+      try {
+        const piece = JSON.parse(payload).choices?.[0]?.delta?.content;
+        if (piece) { out += piece; onText(out); }
+      } catch { /* riga incompleta o di servizio */ }
+    }
   }
-  if (!res.ok) throw friendlyError(res.status, await res.text().catch(() => ''));
-  const data = await res.json();
-  return data.choices?.[0]?.message?.content ?? '';
+  return out;
 }
 
-export async function chat(messages, { json = false, cfg } = {}) {
+async function callOnce({ baseUrl, model, apiKey, provider }, messages, json, onText) {
+  const efforts = effortsFor(provider, model);
+  const gemini3 = /gemini-(?:[3-9]|\d{2,})|gemini-(?:flash|pro)/i.test(model) && !/gemini-2/i.test(model);
+  for (let k = rejectedEffort.get(model) || 0; ; k++) {
+    const body = { model, messages };
+    // Google sconsiglia di cambiare la temperatura sui Gemini 3+ (può rallentare o far ripetere il modello)
+    if (!gemini3) body.temperature = 0.2;
+    if (json) body.response_format = { type: 'json_object' };
+    if (efforts[k]) body.reasoning_effort = efforts[k];
+    if (onText) body.stream = true;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+    let res;
+    try {
+      res = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        // livello di ragionamento non accettato da questo modello: provo il successivo
+        if (res.status === 400 && efforts[k] && /reason|think|effort|budget|level/i.test(txt)) {
+          rejectedEffort.set(model, k + 1);
+          continue;
+        }
+        throw friendlyError(res.status, txt);
+      }
+      if (onText && res.body && /event-stream/i.test(res.headers.get('content-type') || '')) {
+        return await readStream(res, onText);
+      }
+      const data = await res.json();
+      return data.choices?.[0]?.message?.content ?? '';
+    } catch (e) {
+      if (e.name === 'AbortError') {
+        const t = new Error('Il servizio AI non ha risposto in tempo, riprova');
+        t.status = 504; // trattato come sovraccarico: passa al modello di riserva
+        throw t;
+      }
+      if (e.status) throw e;
+      throw new Error('Connessione al servizio AI non riuscita (sei offline?)');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+// onText(testoParziale): se presente, la risposta arriva in streaming e viene mostrata mentre si scrive.
+export async function chat(messages, { json = false, cfg, onText } = {}) {
   cfg = cfg || (await getAiConfig());
-  const main = resolve(cfg);
+  const main = { ...resolve(cfg), provider: cfg.provider };
   if (!main.apiKey) throw new Error('Inserisci la chiave API nelle Impostazioni');
   if (!main.baseUrl || !main.model) throw new Error('Configura URL e modello nelle Impostazioni');
   const models = [main.model, ...(BACKUP_MODELS[cfg.provider] || []).filter(m => m !== main.model)];
@@ -88,13 +156,15 @@ export async function chat(messages, { json = false, cfg } = {}) {
   for (const [i, model] of models.entries()) {
     // sul modello principale riprovo una volta dopo una breve pausa (i sovraccarichi di solito durano poco)
     for (let attempt = 0; attempt < (i === 0 ? 2 : 1); attempt++) {
+      let started = false;
+      const cb = onText && (t => { started = true; onText(t); });
       try {
-        return await callOnce({ ...main, model }, messages, json);
+        return await callOnce({ ...main, model }, messages, json, cb);
       } catch (e) {
         last = e;
         const busy = e.status === 429 || e.status >= 500;
-        if (!busy) throw e;
-        if (attempt === 0 && i === 0 && e.status !== 429) await wait(1500); else break;
+        if (!busy || started) throw e;
+        if (attempt === 0 && i === 0 && e.status !== 429 && e.status !== 504) await wait(1000); else break;
       }
     }
   }
@@ -236,7 +306,7 @@ Rispondi SOLO con JSON:
 // --- Analisi dell'alimentazione (domande libere sul diario) ---
 // context: dati del diario in testo; history: [{role:'user'|'assistant', content}] della conversazione in corso.
 // Risposta in testo semplice con un markdown minimo (elenchi "- " e **grassetto**).
-export async function nutritionChat(context, history) {
+export async function nutritionChat(context, history, onText) {
   const sys = `Sei un nutrizionista sportivo esperto di cucina italiana e di ricomposizione corporea (perdere grasso mantenendo o aumentando la massa muscolare, in leggero deficit calorico con proteine alte).
 Rispondi alle domande dell'utente sul suo diario alimentare usando SOLO i dati qui sotto. Dai del tu, in italiano, concreto e sintetico (massimo 150 parole salvo richiesta diversa).
 Regole:
@@ -249,7 +319,7 @@ Regole:
 
 DATI DELL'UTENTE
 ${context}`;
-  const out = await chat([{ role: 'system', content: sys }, ...history.slice(-10)]);
+  const out = await chat([{ role: 'system', content: sys }, ...history.slice(-10)], { onText });
   const text = String(out || '').trim();
   if (!text) throw new Error('Risposta AI vuota, riprova');
   return text.slice(0, 4000);
